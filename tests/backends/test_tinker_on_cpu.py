@@ -19,6 +19,7 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     from pear.backends.tinker.config import load_config
 
     root = Path(__file__).resolve().parents[2]
+    model_dir = root / "examples/models/qwen3_8_27b_pear"
     python = tmp_path / "env/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
@@ -32,7 +33,7 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     process = subprocess.run(
         [
             "bash",
-            str(root / "examples/tinker/train.sh"),
+            str(model_dir / "train/run_tinker.sh"),
             "actor_rollout_ref.actor.optim.lr=2e-6",
             "tinker.load_checkpoint_path=tinker://test/weights/previous",
         ],
@@ -50,6 +51,13 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     monkeypatch.setattr(backend.cookbook, "main", main)
     await backend.train(config, {})
     recipe = main.await_args.args[0]
+    metadata = dict(
+        line.split("=", 1)
+        for line in (model_dir / "qwen3_8_27b.sh").read_text().splitlines()
+        if line.startswith(("MODEL_REPO=", "MODEL_REVISION="))
+    )
+    assert recipe.model_name == metadata["MODEL_REPO"] + ":peft:262144"
+    assert config.tinker.model_revision == metadata["MODEL_REVISION"]
     assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == "tinker://test/weights/previous"
     assert recipe.max_tokens == 160000 and recipe.async_config.groups_per_batch == 128
     assert config.actor_rollout_ref.rollout.max_model_len == 164096

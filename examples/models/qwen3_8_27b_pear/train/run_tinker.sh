@@ -2,7 +2,7 @@
 # Qwen3.8-27B training through Tinker Cookbook on PEAR's episode files and simulator pools.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
+ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 cd "$ROOT"
 
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
@@ -12,6 +12,11 @@ EPISODES=${EPISODES:-$ROOT/pear/envs/libero/configs/libero_gso_all.json}
 TOOL_CONFIG=${TOOL_CONFIG:-$ROOT/pear/envs/libero/configs/tool_config.yaml}
 MAX_PROMPT=${MAX_PROMPT:-4096}
 MAX_RESPONSE=${MAX_RESPONSE:-160000}
+
+# Read the model metadata as scripts/download_model.sh does; sourcing the file also configures local GPUs.
+MODEL_FILE=$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh
+MODEL_REPO=$(sed -n 's/^MODEL_REPO=//p' "$MODEL_FILE")
+MODEL_REVISION=$(sed -n 's/^MODEL_REVISION=//p' "$MODEL_FILE")
 
 mkdir -p "$RUN"
 RUN=$(cd "$RUN" && pwd -P)
@@ -32,8 +37,8 @@ export PYTHONPATH=$ROOT${PYTHONPATH:+:$PYTHONPATH}
   trainer.default_local_dir="$RUN/ckpt" \
   trainer.experiment_name="$(basename "$RUN")" \
   trainer.logger="${LOGGER:-'["console","file"]'}" \
-  tinker.base_model=Qwen/Qwen3.8-27B:peft:262144 \
-  tinker.model_revision=1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
+  tinker.base_model="$MODEL_REPO:peft:262144" \
+  tinker.model_revision="$MODEL_REVISION" \
   tinker.renderer=qwen3_8_xhigh_reasoning \
   'tinker.think_end=</think>' \
   ray_kwargs.ray_init.runtime_env.env_vars.LIBERO_CONFIG_PATH="$WORK_DIR/envs/libero/etc/libero" \
