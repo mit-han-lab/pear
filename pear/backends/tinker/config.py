@@ -2,172 +2,118 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import re
-from dataclasses import asdict, dataclass, field
+import os
 from pathlib import Path
 
 from omegaconf import OmegaConf
 
 
-@dataclass
-class TinkerConfig:
-    base_model: str
-    renderer: str
-    episode_files: list[str]
-    tool_configs: list[str]
-    run_dir: str
-    model_revision: str | None = None
-    think_end: str | None = None
-    context_length: int = 262144
-    max_prompt_tokens: int = 4096
-    response_budget: int = 160000
-    rank: int = 32
-    train_mlp: bool = True
-    train_attn: bool = True
-    train_unembed: bool = True
-    learning_rate: float = 1e-5
-    adam_beta1: float = 0.9
-    adam_beta2: float = 0.999
-    adam_eps: float = 1e-8
-    weight_decay: float = 0.01
-    grad_clip_norm: float = 1.0
-    objective: str = "stable_reinforce"
-    loss_config: dict = field(default_factory=dict)
-    topk: int = 32
-    allow_head_continuations: bool = False
-    normalize_advantages: bool = True
-    group_size: int = 8
-    batch_groups: int = 128
-    max_sessions: int = 64
-    prefetch_groups: int | None = None
-    max_staleness: int = 4
-    steps: int = 1000
-    seed: int = 1
-    shuffle: bool = True
-    temperature: float = 1.0
-    top_p: float = 1.0
-    sampler_kind: str = "inflight"
-    train_request_tokens: int = 262144
-    train_inflight_requests: int = 2
-    max_groups_per_step: int = 0
-    save_every: int = 1
-    keep_checkpoints: int = 2
-    dump_training_batch: bool = False
-    init_checkpoint: str | None = None
-    eval_episode_files: list[str] = field(default_factory=list)
-    eval_group_size: int = 1
-    eval_temperature: float = 1.0
-    eval_top_p: float = 0.95
-    ray_address: str | None = None
-    ray_resources: dict[str, float] = field(default_factory=dict)
-    ray_num_cpus: int | None = None
-    simulator_env: dict[str, str] = field(default_factory=dict)
-    image_processor_options: dict = field(default_factory=dict)
-
-    @classmethod
-    def load(cls, path: str, overrides: list[str]) -> TinkerConfig:
-        recipe, options = OmegaConf.load(path), OmegaConf.from_dotlist(overrides)
-        if "loss_config" in options:
-            # Loss options belong to the selected objective; an explicit {} must clear the recipe's options.
-            recipe.loss_config = {}
-        merged = OmegaConf.merge(recipe, options)
-        config = cls(**OmegaConf.to_container(merged, resolve=True))
-        config.validate()
-        return config
-
-    def validate(self) -> None:
-        if self.model_revision is not None and not re.fullmatch(r"[0-9a-f]{40}", self.model_revision):
-            raise ValueError("model_revision must be a full Hugging Face commit hash")
-        for name in (
-            "context_length",
-            "max_prompt_tokens",
-            "response_budget",
-            "rank",
-            "group_size",
-            "batch_groups",
-            "max_sessions",
-            "steps",
-            "train_request_tokens",
-            "train_inflight_requests",
-            "save_every",
-            "keep_checkpoints",
-            "eval_group_size",
+def load_config(mode: str, overrides: list[str]):
+    """Read the same PEAR settings and shell-recipe overrides without importing verl's GPU stack."""
+    if mode not in ("training", "embodied"):
+        raise ValueError("select Tinker through an existing training or evaluation recipe with BACKEND=tinker")
+    root = Path(__file__).resolve().parents[2]
+    layers = [OmegaConf.load(root / "configs" / f"{name}.yaml") for name in ("base", mode)]
+    options = OmegaConf.from_dotlist([arg.lstrip("+") for arg in overrides])
+    layers.append(OmegaConf.load(options.tinker.model_config))
+    for layer in layers:
+        layer.pop("defaults", None)
+        layer.pop("hydra", None)
+    config = OmegaConf.merge(*layers, options)
+    # Service/transport settings only; tasks, budgets and optimization come from the shared recipe.
+    config.tinker = OmegaConf.merge(
+        {"rank": 32, "max_sessions": 64, "train_request_tokens": 262144, "train_inflight_requests": 2},
+        config.get("tinker", {}),
+    )
+    if config.trainer.v1.sampler.max_inflight_sessions is not None:
+        config.tinker.max_sessions = config.trainer.v1.sampler.max_inflight_sessions
+    if not config.tinker.get("model_revision") or not config.tinker.get("renderer"):
+        raise ValueError("the model recipe must supply Tinker's model revision and renderer")
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.max_model_len < config.data.max_prompt_length + config.data.max_response_length:
+        raise ValueError("max_model_len must accommodate the prompt and response budgets")
+    if min(config.tinker.rank, config.tinker.max_sessions, config.tinker.train_inflight_requests) < 1:
+        raise ValueError("Tinker rank, session capacity and request concurrency must be positive")
+    if config.tinker.train_request_tokens < rollout.max_model_len:
+        raise ValueError("tinker.train_request_tokens must accommodate a full context")
+    if mode == "training":
+        actor = config.actor_rollout_ref.actor
+        correction = config.algorithm.rollout_correction
+        if (
+            config.algorithm.adv_estimator != "grpo"
+            or not correction.bypass_mode
+            or correction.loss_type != "reinforce"
+            or not correction.score_centering
+            or actor.loss_agg_mode != "token-mean"
+            or actor.entropy_coeff
+            or actor.use_kl_loss
+            or config.algorithm.use_kl_in_reward
         ):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        for name in ("topk", "max_staleness", "max_groups_per_step", "seed"):
-            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
-        if self.prefetch_groups is not None and (type(self.prefetch_groups) is not int or self.prefetch_groups < 0):
-            raise ValueError("prefetch_groups must be a nonnegative integer or null")
-        for name in ("learning_rate", "adam_eps", "temperature", "eval_temperature", "grad_clip_norm"):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
-                raise ValueError(f"{name} must be positive and finite")
-        if not 0 <= self.adam_beta1 < 1 or not 0 <= self.adam_beta2 < 1:
-            raise ValueError("Adam betas must be in [0, 1)")
-        if not math.isfinite(self.weight_decay) or self.weight_decay < 0:
-            raise ValueError("weight_decay must be nonnegative and finite")
-        if not 0 < self.top_p <= 1 or not 0 < self.eval_top_p <= 1:
-            raise ValueError("top_p and eval_top_p must be in (0, 1]")
-        if self.max_prompt_tokens + self.response_budget > self.context_length:
-            raise ValueError("the prompt and response budgets exceed context_length")
-        if self.group_size < 2:
-            raise ValueError("training needs group_size >= 2")
-        if self.train_request_tokens < self.context_length:
-            raise ValueError("train_request_tokens must accommodate a full context")
-        if self.objective not in ("stable_reinforce", "pear", "importance_sampling", "ppo"):
-            raise ValueError("objective must be stable_reinforce, pear, importance_sampling, or ppo")
-        if not isinstance(self.loss_config, dict):
-            raise ValueError("loss_config must be a mapping")
-        if self.objective == "pear" and (self.topk == 0 or self.top_p != 1 or self.temperature != 1):
-            raise ValueError("PEAR score centering needs topk > 0, temperature=1 and top_p=1")
-        if self.objective == "pear" and self.loss_config:
-            raise ValueError("loss_config applies only to Tinker's built-in objectives")
-        if self.objective == "stable_reinforce":
-            if self.loss_config.keys() - {"kl_coeff", "kl_estimator"}:
-                raise ValueError("stable_reinforce supports kl_coeff and kl_estimator")
-            coefficient = self.loss_config.get("kl_coeff", 0.0)
-            if not isinstance(coefficient, (int, float)) or not math.isfinite(coefficient) or coefficient < 0:
-                raise ValueError("kl_coeff must be nonnegative and finite")
-            if self.loss_config.get("kl_estimator", "k1") not in ("k1", "k3"):
-                raise ValueError("kl_estimator must be k1 or k3")
-        if self.sampler_kind not in ("snapshot", "inflight"):
-            raise ValueError("sampler_kind must be snapshot or inflight")
-        if any(not isinstance(key, str) or not isinstance(value, str) for key, value in self.simulator_env.items()):
-            raise ValueError("simulator_env must map environment variable names to strings")
-        if not self.base_model or not self.renderer or not self.episode_files or not self.tool_configs:
-            raise ValueError("base_model, renderer, episode_files and tool_configs are required")
-        for file in [*self.episode_files, *self.eval_episode_files, *self.tool_configs]:
-            if not Path(file).is_file():
-                raise ValueError(f"missing file: {file}")
-
-    def signature(self) -> str:
-        """Recipe identity for resume; run length, placement and evaluation can change."""
-        config = asdict(self)
-        for key in (
-            "run_dir",
-            "steps",
-            "ray_address",
-            "ray_resources",
-            "ray_num_cpus",
-            "simulator_env",
-            "max_sessions",
-            "prefetch_groups",
-            "train_inflight_requests",
-            "save_every",
-            "keep_checkpoints",
-            "dump_training_batch",
-            "allow_head_continuations",
-            "eval_episode_files",
-            "eval_group_size",
-            "eval_temperature",
-            "eval_top_p",
+            raise ValueError("Tinker supports PEAR's group-relative, token-mean REINFORCE with score centering")
+        if rollout.n < 2 or rollout.temperature != 1 or rollout.top_p != 1 or rollout.top_k != -1:
+            raise ValueError("PEAR training requires groups of at least two and untruncated unit-temperature sampling")
+        if actor.ppo_epochs != 1 or actor.ppo_mini_batch_size != config.data.train_batch_size:
+            raise ValueError("Tinker requires the recipe's single full-batch optimizer update")
+        if (
+            actor.optim.optimizer != "AdamW"
+            or actor.optim.lr_scheduler_type != "constant"
+            or actor.optim.lr_warmup_steps > 0
+            or actor.optim.lr_warmup_steps_ratio
         ):
-            config.pop(key)
-        config["files"] = {
-            str(path): hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            for path in [*self.episode_files, *self.tool_configs]
-        }
-        return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+            raise ValueError("Tinker supports the recipe's constant-rate AdamW optimizer without warmup")
+        if actor.optim.get("override_optimizer_config"):
+            raise ValueError("Tinker uses the shared AdamW settings without optimizer-specific overrides")
+        if actor.policy_loss.rollout_correction != correction:
+            raise ValueError("the actor and driver must use the same score-centering settings")
+        if config.trainer.val_before_train or config.trainer.test_freq != -1:
+            raise ValueError("use the existing evaluation recipes for Tinker checkpoint evaluation")
+        if config.algorithm.filter_groups.max_num_gen_batches:
+            raise ValueError("Tinker uses the recipe's unbounded replacement of constant-reward groups")
+        if (
+            min(
+                config.trainer.save_freq,
+                config.trainer.max_actor_ckpt_to_keep,
+                config.trainer.total_training_steps,
+                config.trainer.total_epochs,
+                config.data.train_batch_size,
+            )
+            < 1
+        ):
+            raise ValueError("training, epoch, batch and checkpoint limits must be positive")
+        if config.trainer.v1.separate_async.parameter_sync_step != 1:
+            raise ValueError("Tinker publishes weights after each optimizer update")
+        if config.trainer.v1.sampler.max_off_policy_strategy != "drop":
+            raise ValueError("Tinker requires PEAR's drop strategy for stale groups")
+        if config.algorithm.filter_groups.metric != "reward":
+            raise ValueError("Tinker filters groups by reward")
+        k = rollout.topk_log_probs
+        if k < 1:
+            raise ValueError("PEAR score centering requires sampler head probabilities")
+        if k > 20 and config.data.max_response_length * k > 1000:
+            raise ValueError(
+                f"Tinker limits top-{k} sampling to {1000 // k} generated tokens per request. "
+                "It cannot run this PEAR recipe with full-length generation calls. "
+                "No alternate loss or smaller head is selected automatically."
+            )
+    # The existing simulator configs resolve their variables on the coordinator as well as on Ray workers.
+    os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
+    return config
+
+
+def signature(config) -> str:
+    """Reject a resume with different tasks, observations or optimization settings."""
+    settings = {
+        "data": OmegaConf.to_container(config.data, resolve=True),
+        "algorithm": OmegaConf.to_container(config.algorithm, resolve=True),
+        "actor": OmegaConf.to_container(config.actor_rollout_ref.actor, resolve=True),
+        "rollout": OmegaConf.to_container(config.actor_rollout_ref.rollout, resolve=False),
+        "model": dict(config.tinker),
+    }
+    for key in ("max_sessions", "train_request_tokens", "train_inflight_requests"):
+        settings["model"].pop(key)
+    settings["data"].pop("val_files", None)
+    settings["files"] = {
+        path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        for path in [*config.data.train_files, config.actor_rollout_ref.rollout.multi_turn.tool_config_path]
+    }
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()

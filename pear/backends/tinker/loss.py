@@ -5,10 +5,6 @@ from collections.abc import Iterator
 import numpy as np
 import tinker
 import torch
-from tinker_cookbook.completers import TokensWithLogprobs
-from tinker_cookbook.rl.data_processing import trajectory_to_data
-from tinker_cookbook.rl.types import Trajectory as CookbookTrajectory
-from tinker_cookbook.rl.types import Transition
 
 from .rollout import Trajectory
 
@@ -60,44 +56,7 @@ def group_advantages(rewards: list[float], normalize: bool = True) -> list[float
     return advantages.tolist()
 
 
-def stable_reinforce_data(trajectory: Trajectory, advantage: float, normalizer: int) -> list[tinker.Datum]:
-    """Use Cookbook's multimodal shifts and provenance, with PEAR's batch-wide token weighting."""
-    transitions = []
-    for index, turn in enumerate(trajectory.turns):
-        if not turn.sequence_id:
-            raise ValueError("stable_reinforce requires a recorded sequence_id for every sampled turn")
-        if len(turn.logprobs) != len(turn.tokens) or not np.isfinite(turn.logprobs).all():
-            raise ValueError("missing or non-finite sampled log probabilities")
-        last = index == len(trajectory.turns) - 1
-        transitions.append(
-            Transition(
-                ob=turn.prompt,
-                ac=TokensWithLogprobs(tokens=turn.tokens, maybe_logprobs=turn.logprobs, sequence_id=turn.sequence_id),
-                reward=trajectory.reward if last else 0.0,
-                episode_done=last,
-            )
-        )
-    data = trajectory_to_data(
-        CookbookTrajectory(transitions=transitions, final_ob=tinker.ModelInput.from_ints([])),
-        traj_advantage=advantage / normalizer,
-        include_provenance=True,
-    )
-    for datum in data:
-        # Cookbook emits a diagnostic mask; the native loss accepts only these three tensors.
-        # Observation masking is already encoded in the zero advantages and provenance spans.
-        datum.loss_fn_inputs.pop("mask")
-    return data
-
-
-def builtin_loss_config(config, normalizer: int) -> dict:
-    if config.objective != "stable_reinforce":
-        return config.loss_config
-    # The service sums both terms. Normalize an optional KL term by the same full-batch token count
-    # as the advantages, and explicitly disable its default KL when the recipe does not request one.
-    return {**config.loss_config, "kl_coeff": config.loss_config.get("kl_coeff", 0.0) / normalizer}
-
-
-def trajectory_datum(trajectory: Trajectory, advantage: float, topk: int, normalizer: int) -> tinker.Datum | None:
+def trajectory_datum(trajectory: Trajectory, advantage: float, topk: int) -> tinker.Datum | None:
     """One trajectory, with targets only at sampled positions and images retained in its input."""
     if not trajectory.turns:
         return None
@@ -108,7 +67,7 @@ def trajectory_datum(trajectory: Trajectory, advantage: float, topk: int, normal
         chunks.append(tinker.EncodedTextChunk(tokens=last.tokens[:-1]))
     model_input = tinker.ModelInput(chunks=chunks)
     length = model_input.length
-    targets = np.full((length, topk + 1), -1, dtype=np.int64) if topk else np.zeros(length, dtype=np.int64)
+    targets = np.full((length, topk + 1), -1, dtype=np.int64)
     mask = np.zeros(length, dtype=np.float32)
     sampled = np.zeros(length, dtype=np.float32)
     heads = np.zeros((length, topk), dtype=np.float32)
@@ -120,22 +79,15 @@ def trajectory_datum(trajectory: Trajectory, advantage: float, topk: int, normal
             raise ValueError("missing sampled log probabilities")
         mask[start:end] = 1
         sampled[start:end] = turn.logprobs
-        if topk:
-            if np.shape(turn.head_ids) != (len(turn.tokens), topk):
-                raise ValueError("sampler head dimensions do not match generated tokens")
-            targets[start:end, 0] = turn.tokens
-            targets[start:end, 1:] = turn.head_ids
-            heads[start:end] = turn.head_logprobs
-        else:
-            targets[start:end] = turn.tokens
+        if np.shape(turn.head_ids) != (len(turn.tokens), topk):
+            raise ValueError("sampler head dimensions do not match generated tokens")
+        targets[start:end, 0] = turn.tokens
+        targets[start:end, 1:] = turn.head_ids
+        heads[start:end] = turn.head_logprobs
     if not np.isfinite(sampled).all() or not np.isfinite(heads).all():
         raise ValueError("non-finite rollout log probabilities")
-    inputs = sparse_targets(targets) if topk else {"target_tokens": tinker.TensorData.from_numpy(targets)}
-    if topk:
-        inputs.update(mask=mask, head_logprobs=heads, advantages=mask * advantage)
-    else:
-        # Built-in policy losses sum their terms; scale once over the entire optimizer batch, not each request.
-        inputs.update(logprobs=sampled, advantages=mask * (advantage / normalizer))
+    inputs = sparse_targets(targets)
+    inputs.update(mask=mask, head_logprobs=heads, advantages=mask * advantage)
     return tinker.Datum(model_input=model_input, loss_fn_inputs=inputs)
 
 
@@ -147,7 +99,7 @@ class PearLoss:
             raise ValueError("a training batch must contain generated tokens")
         self.normalizer = normalizer
 
-    async def forward_backward(self, client, data: list[tinker.Datum]):
+    def forward_backward(self, client, data: list[tinker.Datum]):
         pieces, sections = split_targets(data)
 
         def loss(_, logprobs):
@@ -156,7 +108,7 @@ class PearLoss:
             joined = [torch.cat(logprobs[section], dim=-1) for section in sections]
             return self(data, joined)
 
-        return await client.forward_backward_custom(pieces, loss)
+        return client.forward_backward_custom(pieces, loss)
 
     def __call__(self, data: list[tinker.Datum], logprobs: list[torch.Tensor]):
         terms, corrections = [], []
@@ -190,17 +142,14 @@ def training_batches(groups, config) -> tuple[int, Iterator[list[tinker.Datum]]]
     def batches():
         batch, tokens = [], 0
         for group in groups:
-            advantages = group_advantages([t.reward for t in group.trajectories], config.normalize_advantages)
+            advantages = group_advantages(
+                [t.reward for t in group.trajectories], config.algorithm.norm_adv_by_std_in_grpo
+            )
             for trajectory, advantage in zip(group.trajectories, advantages, strict=True):
-                if config.objective == "stable_reinforce":
-                    data = stable_reinforce_data(trajectory, advantage, normalizer)
-                else:
-                    datum = trajectory_datum(
-                        trajectory, advantage, config.topk if config.objective == "pear" else 0, normalizer
-                    )
-                    data = [datum] if datum is not None else []
+                datum = trajectory_datum(trajectory, advantage, config.actor_rollout_ref.rollout.topk_log_probs)
+                data = [datum] if datum is not None else []
                 for datum in data:
-                    if batch and tokens + datum.model_input.length > config.train_request_tokens:
+                    if batch and tokens + datum.model_input.length > config.tinker.train_request_tokens:
                         yield batch
                         batch, tokens = [], 0
                     batch.append(datum)

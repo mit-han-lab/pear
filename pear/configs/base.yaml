@@ -17,6 +17,7 @@ run_sizes:
 
 algorithm:
   adv_estimator: grpo  # a sample's advantage within its group: no critic
+  norm_adv_by_std_in_grpo: true
   use_kl_in_reward: false  # no reference policy
 
 trainer:
@@ -38,6 +39,8 @@ trainer:
       max_inflight_sessions: null
 
 data:
+  shuffle: true
+  seed: null
   custom_cls:  # the episodes: episode files turned into rows
     path: pear/agent_loop/dataset.py
     name: EpisodeDataset

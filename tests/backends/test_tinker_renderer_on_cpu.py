@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import io
-from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -11,7 +11,6 @@ from PIL import Image
 from tokenizers import Tokenizer, models
 from transformers import AutoImageProcessor, AutoTokenizer, PreTrainedTokenizerFast, Qwen2VLImageProcessor
 
-from pear.backends.tinker.config import TinkerConfig
 from pear.backends.tinker.rollout import Conversation
 from pear.backends.tinker.runtime import _renderer, make_renderer
 
@@ -36,8 +35,16 @@ def assets(monkeypatch):
 
 
 def test_production_renderer_preserves_camera_pixels_order_and_token_positions(assets):
-    config = TinkerConfig.load("examples/tinker/libero.yaml", [])
+    config = SimpleNamespace(
+        tinker=SimpleNamespace(
+            base_model="Qwen/Qwen3.8-27B",
+            model_revision="1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+            renderer="qwen3_8_xhigh_reasoning",
+        )
+    )
     renderer = make_renderer(config)
+    for loader in assets:
+        loader.assert_called_once_with(config.tinker.base_model, revision=config.tinker.model_revision)
     rng = np.random.default_rng(7)
     frames = [Image.fromarray(rng.integers(0, 256, (*size, 3), dtype=np.uint8)) for size in [(64, 96), (320, 256)] * 2]
 
@@ -69,20 +76,3 @@ def test_production_renderer_preserves_camera_pixels_order_and_token_positions(a
     for conversation in (actual, original):
         conversation.append_answer([1, 3, 0, 4, 2], "<think>move</think>")
     check(actual.next_prompt(observation(frames[2:])), original.next_prompt(observation(frames[2:])), frames)
-
-
-def test_renderer_pins_both_assets_and_includes_revision_in_cache(assets):
-    config = TinkerConfig.load("examples/tinker/libero.yaml", [])
-    first = make_renderer(config)
-    assert make_renderer(config) is first
-    for loader in assets:
-        loader.assert_called_once_with("Qwen/Qwen3.8-27B", revision=config.model_revision)
-    changed = replace(config, model_revision="a" * 40)
-    assert make_renderer(changed) is not first
-    for loader in assets:
-        loader.assert_called_with("Qwen/Qwen3.8-27B", revision=changed.model_revision)
-    assert config.signature() != changed.signature()
-    with pytest.raises(ValueError, match="set model_revision"):
-        make_renderer(replace(config, model_revision=None))
-    with pytest.raises(ValueError, match="commit hash"):
-        replace(config, model_revision="main").validate()

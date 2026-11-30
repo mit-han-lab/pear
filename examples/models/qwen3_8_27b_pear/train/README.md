@@ -71,3 +71,63 @@ Extra arguments are Hydra overrides.
 ## Evaluate
 
 [Evaluation](../../../eval/README.md) has one recipe per benchmark, for a model directory exported from a checkpoint.
+
+## Tinker
+
+The same stage scripts accept `BACKEND=tinker`; `BACKEND=verl` remains the default. Task files, repetitions,
+simulator configs, budgets and training settings come from the existing recipe. Tinker supplies sampling and LoRA
+updates; the coordinator needs CPUs only. Local full-model checkpoints cannot be loaded into Tinker.
+
+**Service blocker:** these recipes use top-32 score centering. Tinker currently permits top-32 probabilities only
+with at most 31 generated tokens per request. The backend rejects that configuration before starting paid model work
+or simulators. It does not split generation into short calls or substitute StableReinforce. Explicitly changing
+`actor_rollout_ref.rollout.topk_log_probs` to at most 20 permits full-length calls but changes the recipe's head width.
+
+Install the optional coordinator environment and authenticate:
+
+```bash
+WORK_DIR=<work dir> bash scripts/install.sh tinker
+<work dir>/envs/tinker/bin/tinker auth login
+```
+
+Install the simulators with the existing installer targets. Start the existing Ray launcher on the head and workers,
+setting `NUM_CPUS` to the allocation each process actually owns:
+
+```bash
+export WORK_DIR=<work dir>
+NUM_CPUS=2 bash scripts/start_ray_node.sh cpu
+# On a LIBERO worker:
+NUM_CPUS=8 bash scripts/start_ray_node.sh libero <head ip>:6379
+# On an already prepared Isaac machine; use robodojo or robolab:
+RAY_ENV=$WORK_DIR/envs/tinker bash scripts/start_ray_node.sh robodojo <head ip>:6379
+```
+
+Ray and Python versions must match across nodes. The simulator installation and GPU requirements stay the same.
+On Isaac machines, `SIM_LIBERO_CPUS` can advertise an explicit spare CPU budget for LIBERO. Set
+`ROBODOJO_SERVER_N` or `ROBOLAB_SERVER_N` to the simulator GPUs used by the run; alternatively set `SIM_NNODES` and
+`SIM_GPUS_PER_NODE`. These counts do not depend on model GPUs. `tinker.max_sessions` controls concurrent episodes
+(default 64); an eight-trajectory group can use fewer than eight simulator sessions.
+
+Select the backend on the ordinary recipe invocation (subject to the service limit above):
+
+```bash
+export WORK_DIR=<work dir> BACKEND=tinker RAY_ADDRESS=<head ip>:6379
+RUN=<run 1> bash examples/models/qwen3_8_27b_pear/train/run_stage1.sh
+MODEL=<run 1>/ckpt RUN=<run 2> bash examples/models/qwen3_8_27b_pear/train/run_stage2.sh
+ROBODOJO_SERVER_N=1 MODEL=<run 2>/ckpt RUN=<run 3> \
+  bash examples/models/qwen3_8_27b_pear/train/run_stage3.sh
+```
+
+Reuse `RUN` to resume model, optimizer and pending rollout state; increase `STEPS` to continue a finished run.
+Use a new `RUN` and `MODEL=<previous run>/ckpt` to initialize the next stage with a fresh optimizer. `MODEL` also
+accepts a persistent Tinker training checkpoint path. `tinker.rank` selects the LoRA rank (default 32) and must match
+loaded checkpoints. Ordinary configuration overrides still use the shared PEAR keys, including
+`actor_rollout_ref.actor.optim.lr`.
+
+All five robotic evaluation scripts accept the same backend selection and write the usual `val_dumps` records:
+
+```bash
+BACKEND=tinker MODEL=<run>/ckpt EVAL_STEP=<step> RUN=<evaluation dir> bash examples/eval/eval_libero.sh
+```
+
+For base-model evaluation, use `MODEL=Qwen/Qwen3.8-27B`. Evaluation does not request training head probabilities.

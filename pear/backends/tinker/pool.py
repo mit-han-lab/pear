@@ -15,12 +15,10 @@ class RolloutPool:
         self.jobs = {}
         self.changed, self.wake = asyncio.Event(), asyncio.Event()
         self.task = None
-        extra = config.prefetch_groups
-        self.limit = config.batch_groups + (
-            max(1, config.max_sessions // config.group_size) if extra is None else extra
+        self.limit = config.data.train_batch_size + max(
+            1, config.tinker.max_sessions // config.actor_rollout_ref.rollout.n
         )
         self.held_groups, self.finished = 0, False
-        self.batch_start = state.counters["completed"]
         for name in {task.env_class for task in tasks}:
             if caps[name] < 1:
                 raise ValueError(f"{name} has no session slots")
@@ -33,23 +31,19 @@ class RolloutPool:
         for group in list(self.state.groups):
             if not any(t is not None for t in group.trajectories):
                 continue
-            if group.uid not in active and self.state.step - group.dispatch_step > self.config.max_staleness:
+            if group.uid not in active and self.state.step - group.dispatch_step > (
+                self.config.trainer.v1.sampler.max_off_policy_threshold - 1
+            ):
                 if group.complete:
                     self.state.groups.remove(group)
                 else:
                     # A resumed partial group keeps its task but cannot mix fresh samples with stale members.
-                    group.trajectories = [None] * self.config.group_size
+                    group.trajectories = [None] * self.config.actor_rollout_ref.rollout.n
                     group.dispatch_step = self.state.step
                 self.state.counters["stale"] += 1
 
     def _fill(self) -> None:
         if self.finished:
-            return
-        if (
-            self.config.prefetch_groups == 0
-            and self.config.max_groups_per_step
-            and self.state.counters["completed"] - self.batch_start >= self.config.max_groups_per_step
-        ):
             return
         self._discard_stale()
         capacity = self.limit - self.held_groups
@@ -64,7 +58,10 @@ class RolloutPool:
             for member, trajectory in enumerate(group.trajectories):
                 if trajectory is not None or (group.uid, member) in reserved:
                     continue
-                if len(self.jobs) >= self.config.max_sessions or usage[task.env_class] >= self.caps[task.env_class]:
+                if (
+                    len(self.jobs) >= self.config.tinker.max_sessions
+                    or usage[task.env_class] >= self.caps[task.env_class]
+                ):
                     return
                 job = asyncio.create_task(self.rollout.run(task, self.sampler, group.uid, member))
                 self.jobs[job] = group.uid, member
@@ -78,9 +75,18 @@ class RolloutPool:
                 schedule(group)
         # Queue tasks in dataset order even when a family is busy. Each group acquires individual slots;
         # statistical group size is independent of the number of simultaneously running simulator Apps.
-        while len(self.jobs) < self.config.max_sessions and len(self.state.groups) < capacity:
-            index = self.state.next_task(len(self.tasks), self.config.seed, self.config.shuffle)
-            group = Group(f"g{self.state.next_group:012d}", index, self.state.step, [None] * self.config.group_size)
+        while (
+            len(self.jobs) < self.config.tinker.max_sessions
+            and len(self.state.groups) < capacity
+            and self.state.epoch < self.config.trainer.total_epochs
+        ):
+            index = self.state.next_task(len(self.tasks), self.config.data.seed, self.config.data.shuffle)
+            group = Group(
+                f"g{self.state.next_group:012d}",
+                index,
+                self.state.step,
+                [None] * self.config.actor_rollout_ref.rollout.n,
+            )
             self.state.next_group += 1
             self.state.groups.append(group)
             schedule(group)
@@ -90,6 +96,12 @@ class RolloutPool:
             while True:
                 self.wake.clear()
                 self._fill()
+                if (
+                    not self.jobs
+                    and self.state.epoch >= self.config.trainer.total_epochs
+                    and all(group.complete for group in self.state.groups)
+                ):
+                    return
                 waiter = asyncio.create_task(self.wake.wait())
                 try:
                     done, _ = await asyncio.wait([*self.jobs, waiter], return_when=asyncio.FIRST_COMPLETED)
@@ -106,7 +118,10 @@ class RolloutPool:
                         self.state.counters["completed"] += 1
                         self.state.counters["episodes"] += len(group.trajectories)
                         self.state.counters["successes"] += sum(int(t.reward) for t in group.trajectories)
-                        if len({t.reward for t in group.trajectories}) == 1:
+                        if (
+                            self.config.algorithm.filter_groups.enable
+                            and len({t.reward for t in group.trajectories}) == 1
+                        ):
                             self.state.groups.remove(group)
                             self.state.counters["filtered"] += 1
                 if done:
@@ -119,23 +134,21 @@ class RolloutPool:
             self.changed.set()
 
     async def take_batch(self, *, final=False):
-        first_count = self.batch_start if self.config.prefetch_groups == 0 else self.state.counters["completed"]
         while True:
             if self.task.done():
                 await self.task
-                raise RuntimeError("rollout producer stopped")
             self._discard_stale()
             groups = [group for group in self.state.groups if group.complete]
-            if len(groups) >= self.config.batch_groups:
-                selected = groups[: self.config.batch_groups]
+            if len(groups) >= self.config.data.train_batch_size:
+                selected = groups[: self.config.data.train_batch_size]
                 self.state.groups = [group for group in self.state.groups if group not in selected]
-                self.held_groups = len(selected) if self.config.prefetch_groups is not None else 0
+                self.held_groups = len(selected)
                 self.finished = final
                 self.wake.set()
                 return selected
-            limit = self.config.max_groups_per_step
-            if limit and self.state.counters["completed"] - first_count >= limit:
-                raise RuntimeError(f"fewer than batch_groups usable groups after {limit} completed groups")
+            if self.task.done():
+                await self.task
+                return None  # the recipe's epoch budget ended without another complete statistical batch
             self.changed.clear()
             waiter = asyncio.create_task(self.changed.wait())
             try:
@@ -146,7 +159,6 @@ class RolloutPool:
 
     def update_completed(self):
         self.held_groups = 0
-        self.batch_start = self.state.counters["completed"]
         self.wake.set()
 
     async def close(self) -> None:

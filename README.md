@@ -67,7 +67,7 @@ Then start a Ray cluster and launch your first run:
 - [Installation](docs/getting_started/installation.md)
 - [Quick Start](docs/getting_started/quickstart.md)
 - [Recipes](examples/README.md)
-- [Tinker backend](examples/tinker/README.md): sampling and LoRA training through Tinker with PEAR's simulators
+- [Tinker backend](examples/models/qwen3_8_27b_pear/train/README.md#tinker): optional service backend for the existing recipes
 
 ## Supported Models
 

@@ -5,6 +5,7 @@
 # modules verl imports for it (MODEL_MODULES), the sizes its own arithmetic needs (GPUS_PER_NODE, TP and
 # SESSIONS_PER_REPLICA; a TP or SESSIONS_PER_REPLICA the recipe set wins) and model_image_tokens. Its replicas decode
 # speculatively when the recipe's SPECULATIVE_TOKENS is above 0.
+# Pass tinker as the source argument for remote model work.
 
 # the base model on the Hugging Face Hub and its revision, which scripts/download_model.sh downloads
 MODEL_REPO=Qwen/Qwen3.8-27B
@@ -22,6 +23,25 @@ model_image_tokens() {
   local rows=$((($2 + token_px / 2) / token_px))
   echo $((columns * rows))
 }
+
+MODEL_ARGS=(
+  actor_rollout_ref.model.path="$MODEL"
+  actor_rollout_ref.model.trust_remote_code=True
+  +data.apply_chat_template_kwargs.enable_thinking=true
+)
+
+if [ "${1:-verl}" = tinker ]; then
+  MODEL_ARGS+=(
+    +tinker.model_config="$ROOT/pear/models/qwen3_5/config.yaml"
+    +tinker.base_model="$MODEL_REPO:peft:262144"
+    +tinker.model_revision="$MODEL_REVISION"
+    +tinker.renderer=qwen3_8_xhigh_reasoning
+    '+tinker.think_end=</think>'
+  )
+  return
+fi
+# The model family's GPU kernels and precision settings, selected through Hydra on verl.
+MODEL_ARGS=(+qwen3_5=config "${MODEL_ARGS[@]}")
 
 # 4 x GB300 per machine: two TP2 replicas per rollout machine on vLLM's own prefix cache, the actor as FSDP 4 x Ulysses
 # SP 4 with FlashAttention-4. One FSDP shard group per machine keeps FSDP and Ulysses traffic on its NVLink, the
@@ -94,16 +114,7 @@ if ((${SPECULATIVE_TOKENS:-0} > 0)); then
   )
 fi
 
-MODEL_ARGS=(
-  # the Qwen3.5 family's own config (pear/models/qwen3_5/config.yaml): its training kernels and its rollout
-  # kernels, with their GPU backends for Blackwell and Hopper, and what stays in fp32. The training kernels' GPU
-  # backend or the rollout kernels off: actor.fsdp_config.use_gpu_backend=false or rollout.kernels=null
-  +qwen3_5=config
-  actor_rollout_ref.model.path="$MODEL"
-  actor_rollout_ref.model.trust_remote_code=True
-  "+actor_rollout_ref.model.override_config.attn_implementation=$ATTN_IMPL"
-  +data.apply_chat_template_kwargs.enable_thinking=true
-)
+MODEL_ARGS+=("+actor_rollout_ref.model.override_config.attn_implementation=$ATTN_IMPL")
 
 MODEL_ROLLOUT_ARGS=(
   actor_rollout_ref.rollout.tensor_model_parallel_size="$TP"

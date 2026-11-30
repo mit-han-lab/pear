@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pickle
@@ -10,6 +9,7 @@ from pathlib import Path
 
 from pear.utils.file_utils import write_text_atomically
 
+from .config import signature
 from .rollout import Trajectory
 
 
@@ -27,6 +27,7 @@ class Group:
 
 @dataclass
 class RunState:
+    seed: int = field(default_factory=lambda: random.SystemRandom().randrange(2**31))
     step: int = 0
     epoch: int = 0
     cursor: int = 0
@@ -36,10 +37,10 @@ class RunState:
         default_factory=lambda: {"completed": 0, "filtered": 0, "stale": 0, "episodes": 0, "successes": 0}
     )
 
-    def next_task(self, task_count: int, seed: int, shuffle: bool) -> int:
+    def next_task(self, task_count: int, seed: int | None, shuffle: bool) -> int:
         order = list(range(task_count))
         if shuffle:
-            random.Random(seed + self.epoch).shuffle(order)
+            random.Random((self.seed if seed is None else seed) + self.epoch).shuffle(order)
         index = order[self.cursor]
         self.cursor += 1
         if self.cursor == task_count:
@@ -54,25 +55,21 @@ class Checkpoints:
 
     def __init__(self, config) -> None:
         self.config = config
-        self.root = Path(config.run_dir) / "checkpoints"
+        self.root = Path(config.trainer.default_local_dir)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.loaded_id: str | None = None
 
     def load(self) -> tuple[RunState, str] | None:
         meta = self.reference()
         if meta is None:
             return None
-        if meta["signature"] != self.config.signature():
+        if meta["signature"] != signature(self.config):
             raise ValueError(
-                "checkpoint recipe differs from this run; use a new run_dir and init_checkpoint to fork it"
+                "checkpoint recipe differs from this run; use a new RUN with MODEL set to this checkpoint to start a new stage"
             )
         # Only checkpoints written in this run directory are loaded; never accept a pickle from the model service.
         path = self.root / f"step_{int(meta['step']):08d}.pkl"
         with path.open("rb") as file:
             state = pickle.load(file)
-            if self.config.objective == "stable_reinforce":
-                file.seek(0)
-                self.loaded_id = f"{meta['model_path']}:{hashlib.file_digest(file, 'sha256').hexdigest()}"
         if not isinstance(state, RunState) or state.step != meta["step"]:
             raise ValueError("checkpoint state and manifest disagree")
         return state, meta["model_path"]
@@ -98,12 +95,12 @@ class Checkpoints:
                     "version": self.VERSION,
                     "step": state.step,
                     "model_path": saved.path,
-                    "signature": self.config.signature(),
+                    "signature": signature(self.config),
                 },
                 indent=2,
             ),
         )
-        old = sorted(self.root.glob("step_*.pkl"))[: -self.config.keep_checkpoints]
+        old = sorted(self.root.glob("step_*.pkl"))[: -self.config.trainer.max_actor_ckpt_to_keep]
         for checkpoint in old:
             checkpoint.unlink()
         return saved.path
@@ -113,25 +110,8 @@ class Checkpoints:
         meta = self.reference()
         if meta is not None and meta["step"] == state.step:
             self._write_state(replace(state, groups=[*groups, *state.groups]))
-        if self.config.dump_training_batch:
-            self._write_pickle(self.root / "batch.pkl", groups)
 
     def _write_state(self, state: RunState) -> None:
-        if self.config.objective == "stable_reinforce":
-            # Native provenance cannot be replayed in a new service session. Snapshot metadata without
-            # mutating live groups or traversing their prompts, tokens and camera payloads in pickle.
-            episodes = tokens = 0
-            groups = []
-            for group in state.groups:
-                for trajectory in group.trajectories:
-                    if trajectory is not None:
-                        episodes += 1
-                        tokens += trajectory.generated_tokens
-                groups.append(replace(group, trajectories=[None] * len(group.trajectories)))
-            counters = dict(state.counters)
-            counters["pending_episodes"] = counters.get("pending_episodes", 0) + episodes
-            counters["pending_generated_tokens"] = counters.get("pending_generated_tokens", 0) + tokens
-            state = replace(state, groups=groups, counters=counters)
         self._write_pickle(self.root / f"step_{state.step:08d}.pkl", state)
 
     @staticmethod
