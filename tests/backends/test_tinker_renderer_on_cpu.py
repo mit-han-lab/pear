@@ -1,3 +1,4 @@
+# ruff: noqa: E402 -- skip the optional backend before importing its modules
 from __future__ import annotations
 
 import io
@@ -6,10 +7,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-import tinker
 from PIL import Image
 from tokenizers import Tokenizer, models
 from transformers import AutoImageProcessor, AutoTokenizer, PreTrainedTokenizerFast, Qwen2VLImageProcessor
+
+tinker = pytest.importorskip("tinker")
+pytest.importorskip("tinker_cookbook")
 
 from pear.backends.tinker.rollout import Conversation
 from pear.backends.tinker.runtime import _renderer, make_renderer

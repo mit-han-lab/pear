@@ -1,8 +1,11 @@
+# ruff: noqa: E402 -- skip the optional backend before importing its modules
 import numpy as np
 import pytest
-import tinker
 import torch
 from omegaconf import OmegaConf
+
+tinker = pytest.importorskip("tinker")
+pytest.importorskip("tinker_cookbook")
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.tasks import EpisodeTask
