@@ -20,11 +20,19 @@ def load_config(mode: str, overrides: list[str]):
         layer.pop("defaults", None)
         layer.pop("hydra", None)
     config = OmegaConf.merge(*layers, options)
-    # Service/transport settings only; tasks, budgets and optimization come from the shared recipe.
+    # Backend settings only; tasks, budgets and optimizer settings come from the shared recipe.
     config.tinker = OmegaConf.merge(
-        {"rank": 32, "max_sessions": 64, "train_request_tokens": 262144, "train_inflight_requests": 2},
+        {
+            "objective": "stable_reinforce",
+            "rank": 32,
+            "max_sessions": 64,
+            "train_request_tokens": 262144,
+            "train_inflight_requests": 2,
+        },
         config.get("tinker", {}),
     )
+    if config.tinker.objective not in ("stable_reinforce", "pear"):
+        raise ValueError("tinker.objective must be stable_reinforce or pear")
     if config.trainer.v1.sampler.max_inflight_sessions is not None:
         config.tinker.max_sessions = config.trainer.v1.sampler.max_inflight_sessions
     if not config.tinker.get("model_revision") or not config.tinker.get("renderer"):
@@ -49,7 +57,7 @@ def load_config(mode: str, overrides: list[str]):
             or actor.use_kl_loss
             or config.algorithm.use_kl_in_reward
         ):
-            raise ValueError("Tinker supports PEAR's group-relative, token-mean REINFORCE with score centering")
+            raise ValueError("the Tinker adapter expects PEAR's group-relative, token-mean REINFORCE recipe")
         if rollout.n < 2 or rollout.temperature != 1 or rollout.top_p != 1 or rollout.top_k != -1:
             raise ValueError("PEAR training requires groups of at least two and untruncated unit-temperature sampling")
         if actor.ppo_epochs != 1 or actor.ppo_mini_batch_size != config.data.train_batch_size:
@@ -86,15 +94,16 @@ def load_config(mode: str, overrides: list[str]):
             raise ValueError("Tinker requires PEAR's drop strategy for stale groups")
         if config.algorithm.filter_groups.metric != "reward":
             raise ValueError("Tinker filters groups by reward")
-        k = rollout.topk_log_probs
-        if k < 1:
-            raise ValueError("PEAR score centering requires sampler head probabilities")
-        if k > 20 and config.data.max_response_length * k > 1000:
-            raise ValueError(
-                f"Tinker limits top-{k} sampling to {1000 // k} generated tokens per request. "
-                "It cannot run this PEAR recipe with full-length generation calls. "
-                "No alternate loss or smaller head is selected automatically."
-            )
+        if config.tinker.objective == "pear":
+            k = rollout.topk_log_probs
+            if k < 1:
+                raise ValueError("the explicit PEAR loss requires sampler head probabilities")
+            if k > 20 and config.data.max_response_length * k > 1000:
+                raise ValueError(
+                    f"The explicit PEAR loss needs top-{k} sampling, which Tinker limits to "
+                    f"{1000 // k} generated tokens per request. Use the default tinker.objective=stable_reinforce "
+                    "for full-length generation, or explicitly reduce the reference objective's head width."
+                )
     # The existing simulator configs resolve their variables on the coordinator as well as on Ray workers.
     os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
     return config

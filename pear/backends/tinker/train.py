@@ -41,8 +41,12 @@ async def update_policy(client, batches, config, normalizer):
         for batch in batches:
             if len(pending) >= config.tinker.train_inflight_requests:
                 await collect(pending.popleft())
-            # SDK 0.40 orders custom forward/backward calls and optimizer requests on this client.
-            pending.append(asyncio.ensure_future(PearLoss(normalizer).forward_backward(client, batch)))
+            # The SDK orders forward/backward calls and optimizer requests on this client.
+            if config.tinker.objective == "stable_reinforce":
+                future = client.forward_backward(batch, "stable_reinforce", loss_fn_config={"kl_coeff": 0.0})
+            else:
+                future = PearLoss(normalizer).forward_backward(client, batch)
+            pending.append(asyncio.ensure_future(future))
         optimizer = asyncio.ensure_future(client.optim_step(adam))
         while pending:
             await collect(pending.popleft())
@@ -81,7 +85,16 @@ async def train(config, runtime, dataset, renderer, service, initial_model=None)
         raise ValueError(f"the training checkpoint must use LoRA rank {config.tinker.rank}; received {info.lora_rank}")
     if not restored:
         await checkpoints.save(client, state)
-    sampler = await client.save_weights_and_get_sampling_client(kind="inflight")
+    native = config.tinker.objective == "stable_reinforce"
+    sampler = await client.save_weights_and_get_sampling_client(kind="inflight", record_stability_info=native)
+    if restored and native:
+        # Stability records belong to the previous service session. Restore the optimizer and task order,
+        # then resample whole groups. Update only local state after the remote restore has succeeded.
+        for suffix in ("episodes", "generated_tokens"):
+            key = f"resume_discarded_{suffix}"
+            state.counters[key] = state.counters.get(key, 0) + state.counters.pop(f"pending_{suffix}", 0)
+        for group in state.groups:
+            group.dispatch_step = state.step
     rollout = EpisodeRollout(config, renderer, runtime.sessions)
     pool = RolloutPool(config, dataset.tasks, rollout, sampler, runtime.caps, state)
     pool.start()
@@ -95,7 +108,9 @@ async def train(config, runtime, dataset, renderer, service, initial_model=None)
             normalizer, batches = training_batches(groups, config)
             loss_metrics = await update_policy(client, batches, config, normalizer)
             # Publish before stamping newly dispatched groups with this version.
-            pool.sampler = await client.save_weights_and_get_sampling_client(kind="inflight")
+            pool.sampler = await client.save_weights_and_get_sampling_client(
+                kind="inflight", record_stability_info=native
+            )
             state.step += 1
             pool.update_completed()
             if state.step % config.trainer.save_freq == 0 or state.step == config.trainer.total_training_steps:

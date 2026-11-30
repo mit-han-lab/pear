@@ -78,10 +78,15 @@ The same stage scripts accept `BACKEND=tinker`; `BACKEND=verl` remains the defau
 simulator configs, budgets and training settings come from the existing recipe. Tinker supplies sampling and LoRA
 updates; the coordinator needs CPUs only. Local full-model checkpoints cannot be loaded into Tinker.
 
-**Service blocker:** these recipes use top-32 score centering. Tinker currently permits top-32 probabilities only
-with at most 31 generated tokens per request. The backend rejects that configuration before starting paid model work
-or simulators. It does not split generation into short calls or substitute StableReinforce. Explicitly changing
-`actor_rollout_ref.rollout.topk_log_probs` to at most 20 permits full-length calls but changes the recipe's head width.
+Tinker uses native [StableReinforce](https://tinker-docs.thinkingmachines.ai/tinker/losses/stable-reinforce/)
+with full-length sampling calls and service-recorded stability information. PEAR's rewards, group-standardized
+advantages, filtering, token masking, batch-wide normalization and update schedule are retained; the additional
+sampler KL penalty is disabled. StableReinforce is a different loss implementation from PEAR's explicit score
+correction, so this does not guarantee identical updates or learning results.
+
+For explicit-loss comparisons, set `tinker.objective=pear`. This path exports sampler head probabilities;
+top-32 currently limits each request to 31 generated tokens. Full-length reference sampling requires explicitly
+setting `actor_rollout_ref.rollout.topk_log_probs` to at most 20, changing the correction's head width.
 
 Install the optional coordinator environment and authenticate:
 
@@ -108,7 +113,7 @@ On Isaac machines, `SIM_LIBERO_CPUS` can advertise an explicit spare CPU budget 
 `SIM_GPUS_PER_NODE`. These counts do not depend on model GPUs. `tinker.max_sessions` controls concurrent episodes
 (default 64); an eight-trajectory group can use fewer than eight simulator sessions.
 
-Select the backend on the ordinary recipe invocation (subject to the service limit above):
+Select the backend on the ordinary recipe invocation:
 
 ```bash
 export WORK_DIR=<work dir> BACKEND=tinker RAY_ADDRESS=<head ip>:6379
@@ -118,7 +123,8 @@ ROBODOJO_SERVER_N=1 MODEL=<run 2>/ckpt RUN=<run 3> \
   bash examples/models/qwen3_8_27b_pear/train/run_stage3.sh
 ```
 
-Reuse `RUN` to resume model, optimizer and pending rollout state; increase `STEPS` to continue a finished run.
+Reuse `RUN` to resume model, optimizer and task order; increase `STEPS` to continue a finished run. Pending native
+rollouts are resampled because their stability records belong to the previous service session.
 Use a new `RUN` and `MODEL=<previous run>/ckpt` to initialize the next stage with a fresh optimizer. `MODEL` also
 accepts a persistent Tinker training checkpoint path. `tinker.rank` selects the LoRA rank (default 32) and must match
 loaded checkpoints. Ordinary configuration overrides still use the shared PEAR keys, including

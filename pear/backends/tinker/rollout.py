@@ -32,6 +32,7 @@ class Turn:
     text: str
     prompt_tokens: int = 0
     cached_prompt_tokens: int = 0
+    sequence_id: str | None = None
 
 
 @dataclass
@@ -188,7 +189,7 @@ class PearEnvGroupBuilder(EnvGroupBuilder):
 
 
 class PearSamplingClient:
-    """Add PEAR's budget, sampling parameters and head recording to the Cookbook's Tinker sampler."""
+    """Add PEAR's budget, sampling parameters and training records to the Cookbook's Tinker sampler."""
 
     def __init__(self, client, env: PearEnv, uid: str, member: int, restart: int, evaluation: bool) -> None:
         self.client, self.env = client, env
@@ -212,7 +213,8 @@ class PearSamplingClient:
                 "top_k": config.actor_rollout_ref.rollout.top_k,
             }
         )
-        k = 0 if self.evaluation else config.actor_rollout_ref.rollout.topk_log_probs
+        native = not self.evaluation and config.tinker.objective == "stable_reinforce"
+        k = config.actor_rollout_ref.rollout.topk_log_probs if not self.evaluation and not native else 0
         response = await self.client.sample(
             prompt=prompt, num_samples=1, sampling_params=params, topk_sample_logprobs=k
         )
@@ -220,6 +222,8 @@ class PearSamplingClient:
         tokens, logprobs = sequence.tokens, sequence.logprobs
         if logprobs is None or len(logprobs) != len(tokens):
             raise ValueError("sampling must return one log probability per generated token")
+        if native and not sequence.sequence_id:
+            raise ValueError("stable_reinforce requires sampling with record_stability_info=True")
         head_ids = np.empty((len(tokens), 0), dtype=np.int32)
         head_logprobs = np.empty((len(tokens), 0), dtype=np.float32)
         if k:
@@ -244,6 +248,7 @@ class PearSamplingClient:
                 text,
                 prompt.length,
                 response.prompt_cache_hit_tokens,
+                sequence.sequence_id,
             )
         )
         return response
