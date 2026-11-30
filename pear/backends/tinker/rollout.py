@@ -64,7 +64,7 @@ class PearEnv(Env):
     def __init__(self, config, task, session, renderer) -> None:
         self.config, self.task, self.session, self.renderer = config, task, session, renderer
         self.episode = Episode(dict(task.env_args))
-        self.end_reason, self.initial_text = EndReason.ENV, ""
+        self.end_reason = EndReason.ENV
         self.conversation = None
         self.budget = int(session.config.get("response_budget") or config.data.max_response_length)
         if not 0 < self.budget <= config.data.max_response_length:
@@ -80,7 +80,6 @@ class PearEnv(Env):
             self.episode.done, self.episode.success = True, Episode.is_success(result)
             return InitialObservationOverflow(reward=float(self.episode.success), metrics={"stop/tool_stopped": 1.0})
         system = self.session.system_prompt(result)
-        self.initial_text = system + "\n\n" + content[0]["text"]
         self.conversation = await asyncio.to_thread(Conversation, self.renderer, system, content)
         if self.conversation.initial_length > self.config.data.max_prompt_length:
             raise ValueError(f"initial prompt needs {self.conversation.initial_length} tokens, above max_prompt_tokens")
@@ -134,13 +133,15 @@ class PearEnv(Env):
 class PearEnvGroupBuilder(EnvGroupBuilder):
     """One task's group, sharing the dataset's simulator slots."""
 
-    def __init__(self, config, task, session, renderer, slots, family_slots, size=None):
+    def __init__(self, config, task, session, renderer, slots, family_slots):
         self.config, self.task, self.session, self.renderer = config, task, session, renderer
         self.slots, self.family_slots = slots, family_slots
-        self.size = size or config.actor_rollout_ref.rollout.n
 
     async def make_envs(self):
-        return [PearEnv(self.config, self.task, self.session, self.renderer) for _ in range(self.size)]
+        return [
+            PearEnv(self.config, self.task, self.session, self.renderer)
+            for _ in range(self.config.actor_rollout_ref.rollout.n)
+        ]
 
     def logging_tags(self):
         return [self.task.data_source]

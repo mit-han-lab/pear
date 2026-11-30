@@ -64,7 +64,7 @@ class RecipeDryRun:
     for the verl checkout step."""
 
     GPUS = ("gb300", "h100")  # what a recipe's GPU may be
-    RAY_LAUNCH_MARK = "ray_kwargs.ray_init.runtime_env"  # in the text of a recipe that launches on a Ray cluster
+    VERL_LAUNCH_MARK = "3rdparty/verl/scripts/checkout_verl.sh"  # checked by each verl recipe before launch
     PANEL_MODULE = "pear.monitor.progress_panel"  # the progress panel a recipe starts beside its launch
     # a cluster of 4 GPU machines and 2 simulator machines: 2 trainer and 2 rollout machines for a training, 4 rollout
     # machines for an evaluation
@@ -135,10 +135,10 @@ esac
 
     @classmethod
     def recipes(cls, root: Path) -> list[str]:
-        """The tree's recipes that launch on a Ray cluster, by their paths in it."""
+        """The tree's verl recipes that launch on a Ray cluster, by their paths in it."""
         scripts = sorted((root / "examples").rglob("*.sh"))
 
-        return [str(script.relative_to(root)) for script in scripts if cls.RAY_LAUNCH_MARK in script.read_text()]
+        return [str(script.relative_to(root)) for script in scripts if cls.VERL_LAUNCH_MARK in script.read_text()]
 
     def run(self, recipe: str, gpu: str, user_variables: dict[str, str] | None = None) -> RecipeLaunch:
         """The launch of ``recipe`` on a cluster of ``gpu`` machines, with the ``user_variables`` a user gave it."""

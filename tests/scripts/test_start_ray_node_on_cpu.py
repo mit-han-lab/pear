@@ -112,16 +112,6 @@ def test_cpu_nodes_need_no_nvidia_tools(node_start, role, address):
     assert resources == {"libero": 4 if role == "libero" else 0}
 
 
-@pytest.mark.parametrize("cpu_slots", [0, 2])
-def test_isaac_nodes_offer_only_explicit_spare_cpu_capacity(node_start, isaac_runtime, cpu_slots):
-    arguments = node_start.run(
-        "robodojo", "ray-head:6379", SIM_RUNTIME_DIR=isaac_runtime, SIM_LIBERO_CPUS=str(cpu_slots)
-    )
-    assert f"--num-cpus={cpu_slots}" in arguments and f"--num-gpus={GPU_N}" in arguments
-    resources = json.loads(next(a.removeprefix("--resources=") for a in arguments if a.startswith("--resources=")))
-    assert resources == {"robodojo": GPU_N, **({"libero": cpu_slots} if cpu_slots else {})}
-
-
 def test_cpu_worker_rejects_oversubscribed_libero_capacity(node_start):
     with pytest.raises(subprocess.CalledProcessError) as error:
         node_start.run("libero", NUM_CPUS="2", LIBERO_SERVERS_PER_NODE="3")

@@ -99,18 +99,17 @@ class PearDatasetBuilder(RLDatasetBuilder):
 class PearDataset(RLDataset):
     """PEAR episode files as Cookbook environment groups."""
 
-    def __init__(self, config, tool_configs, renderer, evaluation=False):
+    def __init__(self, config, tool_configs, renderer):
         self.config, self.renderer = config, renderer
-        paths = config.data.val_files if evaluation else config.data.train_files
-        self.tasks = load_tasks(paths)
+        self.tasks = load_tasks(config.data.train_files)
         if not self.tasks:
             raise ValueError("the episode files contain no tasks")
         for task in self.tasks:
             if task.env_class not in tool_configs:
                 raise ValueError(f"no environment configuration for {task.env_class}")
-        if not evaluation and config.data.get("shuffle", True):
+        if config.data.get("shuffle", True):
             random.Random(config.data.get("seed") or 0).shuffle(self.tasks)
-        self.batch_size = config.data.get("train_batch_size", 1)
+        self.batch_size = config.data.train_batch_size
         self.slots = asyncio.Semaphore(config.tinker.max_sessions)
         self.sessions = {name: EnvironmentSession(value) for name, value in tool_configs.items()}
         self.family_slots = {
@@ -121,21 +120,20 @@ class PearDataset(RLDataset):
     def __len__(self):
         return math.ceil(len(self.tasks) / self.batch_size)
 
-    def group(self, task, size=None):
+    def get_batch(self, index):
         from .rollout import PearEnvGroupBuilder
 
-        return PearEnvGroupBuilder(
-            self.config,
-            task,
-            self.sessions[task.env_class],
-            self.renderer,
-            self.slots,
-            self.family_slots[task.env_class],
-            size,
-        )
-
-    def get_batch(self, index):
-        return [self.group(task) for task in self.tasks[index * self.batch_size : (index + 1) * self.batch_size]]
+        return [
+            PearEnvGroupBuilder(
+                self.config,
+                task,
+                self.sessions[task.env_class],
+                self.renderer,
+                self.slots,
+                self.family_slots[task.env_class],
+            )
+            for task in self.tasks[index * self.batch_size : (index + 1) * self.batch_size]
+        ]
 
 
 class SimulatorRuntime:

@@ -32,11 +32,9 @@ def run_dir(tmp_path):
 
 @pytest.fixture
 def export(tmp_path):
-    for backend in ("verl", "tinker"):
-        python = tmp_path / f"envs/{backend}/bin/python"
-        python.parent.mkdir(parents=True)
-        python.write_text(PYTHON)
-        python.chmod(0o755)
+    (tmp_path / "envs/verl/bin").mkdir(parents=True)
+    (tmp_path / "envs/verl/bin/python").write_text(PYTHON)
+    (tmp_path / "envs/verl/bin/python").chmod(0o755)
 
     def run(checkpoint_dir: Path, **variables: str) -> tuple[subprocess.CompletedProcess, list[str]]:
         environment = {
@@ -97,28 +95,3 @@ def test_a_checkpoint_without_its_run_s_config_is_not_merged(named_config, expor
         f"no config of the checkpoint's run at {sought_path}: name the run's config as RUN_CONFIG\n"
     )
     assert commands == []
-
-
-@pytest.mark.parametrize("checkpoint_index", ["latest.json", "checkpoints.jsonl"])
-@pytest.mark.parametrize("checkpoint_location", ["run", "ckpt", "index"])
-def test_tinker_run_exports_without_a_verl_config(export, tmp_path, checkpoint_index, checkpoint_location):
-    run = tmp_path / "tinker_run"
-    (run / "ckpt").mkdir(parents=True)
-    index = run / "ckpt" / checkpoint_index
-    index.touch()
-    checkpoint = {"run": run, "ckpt": run / "ckpt", "index": index}[checkpoint_location]
-    process, commands = export(checkpoint)
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert commands == [
-        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {checkpoint} --output {tmp_path / 'model'} --format model"
-    ]
-
-
-def test_direct_tinker_checkpoint_can_export_an_adapter(export, tmp_path):
-    checkpoint = "tinker://run/external_weights/step_1"
-    process, commands = export(checkpoint, RUN_CONFIG="run/training.yaml", EXPORT_FORMAT="adapter")
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert commands == [
-        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {checkpoint} --output {tmp_path / 'model'} "
-        "--format adapter --config run/training.yaml"
-    ]

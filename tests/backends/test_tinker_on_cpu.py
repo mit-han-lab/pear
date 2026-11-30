@@ -1,77 +1,60 @@
 # ruff: noqa: E402 -- skip the optional backend before importing its modules
 import pytest
-import torch
 from omegaconf import OmegaConf
 
 tinker = pytest.importorskip("tinker")
 pytest.importorskip("tinker_cookbook")
 
 
-@pytest.mark.parametrize("checkpoint_index", ["latest.json", "checkpoints.jsonl"])
-def test_export_merges_qwen_projections_and_pins_portable_adapter_metadata(tmp_path, monkeypatch, checkpoint_index):
+@pytest.mark.asyncio
+async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch):
     import json
-    from unittest.mock import Mock
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from unittest.mock import AsyncMock, patch
 
-    import huggingface_hub
-    from safetensors.torch import load_file, save_file
-    from tinker_cookbook import weights
+    from pear.backends.tinker import train as backend
+    from pear.backends.tinker.config import load_config
 
-    from pear.utils.model_merger import export_tinker
-
-    base, adapter, run = (tmp_path / name for name in ("base", "adapter", "run"))
-    for path in (base, adapter, run / "ckpt"):
-        path.mkdir(parents=True)
-    (base / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
-    (base / "processor_config.json").write_text('{"image_processor_type": "Qwen2VLImageProcessor"}')
-    target = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
-    norm = "model.language_model.layers.0.linear_attn.A_log"
-    save_file({target: torch.zeros(8, 4, dtype=torch.bfloat16), norm: torch.ones(1)}, base / "model.safetensors")
-    matrices = {}
-    for name, rows, value in (("q", 2, 1), ("k", 2, 2), ("v", 4, 3)):
-        prefix = f"base_model.model.model.layers.0.linear_attn.in_proj_{name}"
-        matrices[f"{prefix}.lora_A.weight"] = torch.full((2, 4), float(value))
-        matrices[f"{prefix}.lora_B.weight"] = torch.full((rows, 2), float(value))
-    save_file(matrices, adapter / "adapter_model.safetensors")
-    (adapter / "adapter_config.json").write_text('{"r": 2, "lora_alpha": 4}')
-    metadata = (
-        {"model_path": "tinker://run/weights/step_1"}
-        if checkpoint_index == "latest.json"
-        else {
-            "name": "final",
-            "batch": 1,
-            "state_path": "tinker://run/weights/step_1",
-        }
+    root = Path(__file__).resolve().parents[2]
+    python = tmp_path / "env/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    python.chmod(0o755)
+    env = {
+        "PATH": os.environ["PATH"],
+        "WORK_DIR": str(tmp_path),
+        "RUN": str(tmp_path / "run"),
+        "TINKER_ENV": str(python.parent.parent),
+    }
+    process = subprocess.run(
+        [
+            "bash",
+            str(root / "examples/tinker/train.sh"),
+            "actor_rollout_ref.actor.optim.lr=2e-6",
+            "tinker.load_checkpoint_path=tinker://test/weights/previous",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
     )
-    (run / "ckpt" / checkpoint_index).write_text(json.dumps(metadata) + "\n")
-    config = run / "training.yaml"
-    OmegaConf.save({"tinker": {"base_model": "Qwen/Qwen3.8-27B:peft:262144", "model_revision": "pinned"}}, config)
-    rest = Mock()
-    rest.get_weights_info_by_tinker_path.return_value.result.return_value = tinker.types.WeightsInfoResponse(
-        base_model="Qwen/Qwen3.8-27B", is_lora=True, lora_rank=2
-    )
-    monkeypatch.setattr(tinker, "RestClient", Mock(return_value=rest))
-    monkeypatch.setattr(weights, "download", Mock(return_value=str(adapter)))
-    snapshot = Mock(return_value=str(base))
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
-
-    export_tinker(str(run), tmp_path / "merged")
-    merged = load_file(next((tmp_path / "merged").glob("*.safetensors")))
-    expected = torch.tensor([4, 4, 16, 16, 36, 36, 36, 36], dtype=torch.bfloat16)[:, None].expand(8, 4)
-    torch.testing.assert_close(merged[target], expected)
-    torch.testing.assert_close(merged[norm], torch.ones(1))
-    assert (tmp_path / "merged/processor_config.json").read_bytes() == (base / "processor_config.json").read_bytes()
-
-    export_tinker("tinker://run/external_weights/step_1", tmp_path / "peft", config, "adapter")
-    metadata = json.loads((tmp_path / "peft/adapter_config.json").read_text())
-    assert metadata["base_model_name_or_path"] == "Qwen/Qwen3.8-27B" and metadata["revision"] == "pinned"
-    converted = load_file(tmp_path / "peft/adapter_model.safetensors")
-    deltas = []
-    for name in ("q", "k", "v"):
-        prefix = f"base_model.model.model.language_model.layers.0.linear_attn.in_proj_{name}"
-        a, b = converted[f"{prefix}.lora_A.weight"], converted[f"{prefix}.lora_B.weight"]
-        deltas.append(b @ a * (metadata["lora_alpha"] / metadata["r"]))
-    torch.testing.assert_close(torch.cat(deltas).to(torch.bfloat16), expected)
-    assert snapshot.call_args.kwargs == {"repo_id": "Qwen/Qwen3.8-27B", "revision": "pinned"}
+    module, name, *overrides = json.loads(process.stdout)
+    assert (module, name) == ("-m", "pear.backends.tinker")
+    with patch.dict(os.environ):
+        config = load_config(overrides)
+        assert os.environ["LIBERO_PYTHON"] == str(tmp_path / "envs/libero/bin/python")
+    main = AsyncMock()
+    monkeypatch.setattr(backend.cookbook, "main", main)
+    await backend.train(config, {})
+    recipe = main.await_args.args[0]
+    assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == "tinker://test/weights/previous"
+    assert recipe.max_tokens == 160000 and recipe.async_config.groups_per_batch == 128
+    assert config.actor_rollout_ref.rollout.max_model_len == 164096
+    assert all(Path(path).is_file() for path in config.data.train_files)
+    assert Path(config.actor_rollout_ref.rollout.multi_turn.tool_config_path).is_file()
 
 
 @pytest.fixture
@@ -242,7 +225,6 @@ def cookbook_rig(tmp_path, monkeypatch):
             "run_dir": str(tmp_path),
             "data": {
                 "train_files": paths,
-                "val_files": paths,
                 "train_batch_size": 2,
                 "shuffle": False,
                 "max_response_length": 12,
@@ -261,8 +243,6 @@ def cookbook_rig(tmp_path, monkeypatch):
                 "project_name": "test",
                 "experiment_name": "test",
                 "logger": [],
-                "validation_data_dir": str(tmp_path / "eval"),
-                "eval_step": 2,
             },
             "tinker": {
                 "base_model": "Qwen/Qwen3.8-27B",
@@ -279,16 +259,23 @@ def cookbook_rig(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_rig):
+@pytest.mark.parametrize("initial_checkpoint", [None, "tinker://test/weights/previous"])
+async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_rig, initial_checkpoint):
     import asyncio
 
     from tinker_cookbook.checkpoint_utils import get_last_checkpoint
 
-    from pear.backends.tinker.config import checkpoint_reference
     from pear.backends.tinker.train import train
 
     rig = cookbook_rig
+    rig.config.tinker.load_checkpoint_path = initial_checkpoint
     await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+    if initial_checkpoint:
+        rig.service.create_training_client_from_state.assert_awaited_once()
+        assert rig.service.create_training_client_from_state.await_args.args[0] == initial_checkpoint
+        rig.service.create_lora_training_client.assert_not_awaited()
+    else:
+        rig.service.create_lora_training_client.assert_awaited_once()
     assert rig.client.updates == 2 and rig.client.overlap > 0
     assert rig.trace.peak == 3 and rig.trace.family_peak == {"A": 2, "B": 1}
     assert not rig.trace.active and rig.trace.lost and rig.trace.opened[0] > 4
@@ -306,12 +293,6 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
     assert ("000001", 604800) in rig.client.saves and ("final", None) in rig.client.saves
     last = get_last_checkpoint(rig.config.trainer.default_local_dir)
     assert last.batch == 2
-    for path in (
-        rig.config.run_dir,
-        rig.config.trainer.default_local_dir,
-        rig.config.trainer.default_local_dir + "/checkpoints.jsonl",
-    ):
-        assert checkpoint_reference(path)[0] == last.state_path
     rig.config.trainer.total_training_steps = 3
     await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
     rig.service.create_training_client_from_state_with_optimizer.assert_awaited_once()
@@ -342,24 +323,3 @@ async def test_cookbook_cancellation_releases_simulator_slots(cookbook_rig):
         await job
     assert not rig.trace.active
     assert dataset.slots._value == 3 and dataset.family_slots["A"]._value == 2
-
-
-@pytest.mark.asyncio
-async def test_evaluation_uses_snapshot_and_preserves_episode_records(cookbook_rig, tmp_path):
-    import json
-
-    from pear.backends.tinker.runtime import PearDataset
-    from pear.backends.tinker.train import evaluate
-
-    rig = cookbook_rig
-    dataset = PearDataset(rig.config, rig.tool_configs, rig.renderer, evaluation=True)
-    await evaluate(rig.config, dataset, rig.service, "tinker://test/weights/final")
-    rig.service.create_training_client_from_state.assert_awaited_once()
-    assert rig.client.publishes == [{"kind": "snapshot"}]
-    records = [json.loads(line) for line in (tmp_path / "eval/eval_2.jsonl").read_text().splitlines()]
-    summary = json.loads((tmp_path / "eval/eval_2_summary.json").read_text())
-    assert len(records) == summary["episodes"] == 16
-    assert summary["score"] == 6 / 16
-    assert all(r["num_turns"] == 2 and r["extra_fields"]["end_reason"] == "env" for r in records)
-    assert all(r["score"] == float(r["extra_fields"]["episode"]["success"]) for r in records)
-    assert not rig.trace.active and rig.trace.peak <= 3

@@ -33,8 +33,6 @@ NUM_CPUS=${NUM_CPUS:-} # required allocation on CPU nodes; defaults to 120 on mo
 # a rollout machine's LIBERO servers, one CPU slot each: a run starts one per slot of its cluster; enough that the
 # machine's sessions seldom queue for a simulator, speculative decoding's shorter generation included
 LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-}
-# Explicit spare CPU budget on Isaac machines. Zero keeps LIBERO off those machines.
-SIM_LIBERO_CPUS=${SIM_LIBERO_CPUS:-0}
 # shared memory next to the replicas' LMCache tiers and TransferQueue's storage units, so not Ray's default (up to
 # 30% of RAM)
 OBJECT_STORE_GB=${OBJECT_STORE_GB:-}
@@ -51,7 +49,7 @@ RAY=${RAY_ENV:-$VERL_ENV}/bin/ray
 RAY_PYTHONPATH=$ROOT/pear/utils/sitecustomize
 PORT_ARGS=()
 # a simulator machine's object store: the sessions' results in flight, one per App at most
-SIM_OBJECT_STORE_GB=${SIM_OBJECT_STORE_GB:-8}
+SIM_OBJECT_STORE_GB=8
 # Ray's workers, below the ephemeral range and Ray's own fixed ports (GCS 6379, dashboard 8265, client 10001)
 MIN_WORKER_PORT=3000
 MAX_WORKER_PORT=5999
@@ -147,21 +145,17 @@ simulator_ray() {
   RAY=${RAY_ENV:-$1}/bin/ray
 }
 
-# An Isaac App's CPU and memory needs remain outside Ray's CPU scheduling. Advertise only an explicit spare budget.
+# What a simulator machine offers: no CPU slots, so that the training's processes go to the training's own machines,
+# and the object store of a simulator machine.
 offer_simulator_resources() {
-  NUM_CPUS=$SIM_LIBERO_CPUS
-  LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-$SIM_LIBERO_CPUS}
-  check_libero_capacity
-  if [ "$LIBERO_SERVERS_PER_NODE" -gt 0 ]; then
-    RESOURCES="{\"$ROLE\": $GPU_N, \"libero\": $LIBERO_SERVERS_PER_NODE}"
-  fi
-  OBJECT_STORE_GB=${OBJECT_STORE_GB:-$SIM_OBJECT_STORE_GB}
+  NUM_CPUS=0
+  OBJECT_STORE_GB=$SIM_OBJECT_STORE_GB
 }
 
 check_libero_capacity() {
   if ! [[ $NUM_CPUS =~ ^[0-9]+$ && $LIBERO_SERVERS_PER_NODE =~ ^[0-9]+$ ]] ||
     [ "$LIBERO_SERVERS_PER_NODE" -gt "$NUM_CPUS" ]; then
-    echo "LIBERO_SERVERS_PER_NODE must fit the offered CPU slots (SIM_LIBERO_CPUS on Isaac machines)" >&2
+    echo "LIBERO_SERVERS_PER_NODE must fit the offered CPU slots" >&2
     exit 1
   fi
 }

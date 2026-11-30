@@ -13,10 +13,6 @@ One recipe per benchmark:
 
 ## Robotic Benchmarks
 
-The five robotic recipes also accept `BACKEND=tinker`, with `MODEL` naming a Tinker run's `ckpt` directory,
-a Tinker checkpoint path, or the service base model. See [Tinker setup](../models/qwen3_8_27b_pear/train/README.md#tinker).
-Tinker needs no local model GPUs; simulator resources still come from the existing Ray workers.
-
 Run a recipe on the head of a Ray cluster whose GPU nodes all started as `rollout`:
 [Quick Start](../../docs/getting_started/quickstart.md) shows how to start one.
 
