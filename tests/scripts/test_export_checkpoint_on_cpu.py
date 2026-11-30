@@ -32,9 +32,11 @@ def run_dir(tmp_path):
 
 @pytest.fixture
 def export(tmp_path):
-    (tmp_path / "envs/verl/bin").mkdir(parents=True)
-    (tmp_path / "envs/verl/bin/python").write_text(PYTHON)
-    (tmp_path / "envs/verl/bin/python").chmod(0o755)
+    for backend in ("verl", "tinker"):
+        python = tmp_path / f"envs/{backend}/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(PYTHON)
+        python.chmod(0o755)
 
     def run(checkpoint_dir: Path, **variables: str) -> tuple[subprocess.CompletedProcess, list[str]]:
         environment = {
@@ -95,3 +97,24 @@ def test_a_checkpoint_without_its_run_s_config_is_not_merged(named_config, expor
         f"no config of the checkpoint's run at {sought_path}: name the run's config as RUN_CONFIG\n"
     )
     assert commands == []
+
+
+def test_tinker_run_exports_without_a_verl_config(export, tmp_path):
+    run = tmp_path / "tinker_run"
+    (run / "ckpt").mkdir(parents=True)
+    (run / "ckpt/latest.json").write_text('{"model_path": "tinker://run/weights/step_1"}')
+    process, commands = export(run)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert commands == [
+        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {run} --output {tmp_path / 'model'} --format model"
+    ]
+
+
+def test_direct_tinker_checkpoint_can_export_an_adapter(export, tmp_path):
+    checkpoint = "tinker://run/external_weights/step_1"
+    process, commands = export(checkpoint, RUN_CONFIG="run/training.yaml", EXPORT_FORMAT="adapter")
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert commands == [
+        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {checkpoint} --output {tmp_path / 'model'} "
+        "--format adapter --config run/training.yaml"
+    ]

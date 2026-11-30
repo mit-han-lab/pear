@@ -4,10 +4,11 @@
 # launch names them (rollout.fp32_modules, which pear/utils/model_merger.py reads). On a machine with the memory for the
 # model:
 #   WORK_DIR=<work dir> bash scripts/export_checkpoint.sh <run dir>/ckpt/global_step_<step> <model directory>
+# Tinker: pass a run/ckpt directory or a tinker:// checkpoint; EXPORT_FORMAT=adapter writes PEFT instead of a model.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CHECKPOINT=${1:?the checkpoint, <run dir>/ckpt/global_step_<step>}
+CHECKPOINT=${1:?the checkpoint directory or tinker:// path}
 MODEL_DIR=${2:?the model directory to write}
 
 # ---- user-adjustable ----
@@ -16,6 +17,16 @@ VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
 # the config of the checkpoint's run, for a checkpoint that is no longer in its run directory
 RUN_CONFIG=${RUN_CONFIG:-}
 # ---- end user-adjustable ----
+
+if [[ "$CHECKPOINT" == tinker://* ]] || [ -f "$CHECKPOINT/latest.json" ] ||
+  [ -f "$CHECKPOINT/ckpt/latest.json" ] || [[ "$CHECKPOINT" == */latest.json || "$CHECKPOINT" == latest.json ]]; then
+  TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker}
+  TINKER_ARGS=(--tinker "$CHECKPOINT" --output "$MODEL_DIR" --format "${EXPORT_FORMAT:-model}")
+  if [ -n "$RUN_CONFIG" ]; then
+    TINKER_ARGS+=(--config "$RUN_CONFIG")
+  fi
+  PYTHONPATH=$ROOT exec "$TINKER_ENV/bin/python" -m pear.utils.model_merger "${TINKER_ARGS[@]}"
+fi
 
 if [ -z "$RUN_CONFIG" ]; then
   # a recipe's run directory holds ckpt/global_step_<step> and, of every launch, hydra/<start time>/.hydra: the start

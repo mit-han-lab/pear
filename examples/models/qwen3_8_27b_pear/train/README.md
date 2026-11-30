@@ -137,3 +137,15 @@ BACKEND=tinker MODEL=<run>/ckpt EVAL_STEP=<step> RUN=<evaluation dir> bash examp
 ```
 
 For base-model evaluation, use `MODEL=Qwen/Qwen3.8-27B`. Evaluation does not request training head probabilities.
+
+Export through the existing command to use the trained model with PEAR's local deployment or verl evaluation:
+
+```bash
+WORK_DIR=<work dir> bash scripts/export_checkpoint.sh <run>/ckpt <model directory>
+```
+
+This downloads Tinker's external weights and uses Cookbook to merge them into the run's pinned Hugging Face base
+model, one shard at a time on CPU. Allow disk space for both the base model and merged output; the output directory
+must not already exist. Set `EXPORT_FORMAT=adapter` for a portable PEFT adapter instead. A direct `tinker://.../weights/...`
+or `tinker://.../external_weights/...` path also works with `RUN_CONFIG=<run>/training.yaml`. Use the exported model
+directory as `MODEL` for the existing verl evaluation or deployment scripts; Tinker resume still uses its service checkpoint.
