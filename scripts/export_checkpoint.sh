@@ -19,7 +19,9 @@ RUN_CONFIG=${RUN_CONFIG:-}
 # ---- end user-adjustable ----
 
 if [[ "$CHECKPOINT" == tinker://* ]] || [ -f "$CHECKPOINT/latest.json" ] ||
-  [ -f "$CHECKPOINT/ckpt/latest.json" ] || [[ "$CHECKPOINT" == */latest.json || "$CHECKPOINT" == latest.json ]]; then
+  [ -f "$CHECKPOINT/ckpt/latest.json" ] || [ -f "$CHECKPOINT/checkpoints.jsonl" ] ||
+  [ -f "$CHECKPOINT/ckpt/checkpoints.jsonl" ] ||
+  [[ "$CHECKPOINT" == */latest.json || "$CHECKPOINT" == latest.json || "$CHECKPOINT" == *checkpoints.jsonl ]]; then
   TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker}
   TINKER_ARGS=(--tinker "$CHECKPOINT" --output "$MODEL_DIR" --format "${EXPORT_FORMAT:-model}")
   if [ -n "$RUN_CONFIG" ]; then

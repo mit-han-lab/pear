@@ -14,14 +14,11 @@ def export_tinker(checkpoint: str, output: Path, config_path: Path | None = None
     """Resolve a PEAR checkpoint and delegate external-weight export and conversion to Cookbook."""
     if output.exists():
         raise FileExistsError(f"output directory already exists: {output}")
-    if not checkpoint.startswith("tinker://"):
-        root = Path(checkpoint)
-        manifest = root if root.is_file() else root / "latest.json"
-        if not manifest.is_file():
-            manifest = root / "ckpt/latest.json"
-        checkpoint = json.loads(manifest.read_text())["model_path"]
-        if config_path is None:
-            config_path = manifest.parent.parent / "training.yaml"
+    from pear.backends.tinker.config import checkpoint_reference
+
+    checkpoint, inferred_config = checkpoint_reference(checkpoint)
+    if config_path is None:
+        config_path = inferred_config
     if config_path is None or not config_path.is_file():
         raise ValueError("set RUN_CONFIG to the Tinker run's training.yaml to select its pinned base-model revision")
     config = OmegaConf.load(config_path)

@@ -1,51 +1,21 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import tinker
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.renderers.base import RenderContext
+from tinker_cookbook.rl.rollout_strategy import RolloutResult, RolloutStrategy
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, InitialObservationOverflow, StepResult
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction, JsonBlockProtocol, NoToolCall
-from pear.agent_loop.tasks import EpisodeTask
-from pear.envs.session import EnvironmentSession
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
-
-
-@dataclass
-class Turn:
-    prompt: tinker.ModelInput
-    tokens: list[int]
-    logprobs: list[float]
-    text: str
-    prompt_tokens: int = 0
-    cached_prompt_tokens: int = 0
-    sequence_id: str | None = None
-
-
-@dataclass
-class Trajectory:
-    episode: Episode
-    task: EpisodeTask
-    end_reason: EndReason
-    turns: list[Turn] = field(default_factory=list)
-    initial_text: str = ""
-
-    @property
-    def reward(self) -> float:
-        return float(self.episode.success)
-
-    @property
-    def generated_tokens(self) -> int:
-        return sum(len(turn.tokens) for turn in self.turns)
 
 
 class Conversation:
@@ -94,7 +64,7 @@ class PearEnv(Env):
     def __init__(self, config, task, session, renderer) -> None:
         self.config, self.task, self.session, self.renderer = config, task, session, renderer
         self.episode = Episode(dict(task.env_args))
-        self.trajectory = Trajectory(self.episode, task, EndReason.ENV)
+        self.end_reason, self.initial_text = EndReason.ENV, ""
         self.conversation = None
         self.budget = int(session.config.get("response_budget") or config.data.max_response_length)
         if not 0 < self.budget <= config.data.max_response_length:
@@ -108,9 +78,9 @@ class PearEnv(Env):
         content, result = await self.session.open(self.episode)
         if result["done"]:
             self.episode.done, self.episode.success = True, Episode.is_success(result)
-            return InitialObservationOverflow(reward=self.trajectory.reward, metrics={"stop/tool_stopped": 1.0})
+            return InitialObservationOverflow(reward=float(self.episode.success), metrics={"stop/tool_stopped": 1.0})
         system = self.session.system_prompt(result)
-        self.trajectory.initial_text = system + "\n\n" + content[0]["text"]
+        self.initial_text = system + "\n\n" + content[0]["text"]
         self.conversation = await asyncio.to_thread(Conversation, self.renderer, system, content)
         if self.conversation.initial_length > self.config.data.max_prompt_length:
             raise ValueError(f"initial prompt needs {self.conversation.initial_length} tokens, above max_prompt_tokens")
@@ -151,125 +121,85 @@ class PearEnv(Env):
         return StepResult(0.0, False, prompt, self.renderer.get_stop_sequences())
 
     def _finish(self, reason: EndReason) -> StepResult:
-        self.trajectory.end_reason = reason
+        self.end_reason = reason
         stop = {EndReason.ENV: "tool_stopped", EndReason.PARSE: "parse_error", EndReason.BUDGET: "max_tokens"}[reason]
-        return StepResult(self.trajectory.reward, True, self.conversation.prompt, [], metrics={f"stop/{stop}": 1.0})
+        return StepResult(
+            float(self.episode.success), True, self.conversation.prompt, [], metrics={f"stop/{stop}": 1.0}
+        )
 
     async def close(self) -> None:
         await self.session.close(self.episode)
 
 
 class PearEnvGroupBuilder(EnvGroupBuilder):
-    """One task's independent episodes; construction uses serializable configuration only."""
+    """One task's group, sharing the dataset's simulator slots."""
 
-    def __init__(self, config, task, tool_config, size=None) -> None:
-        self.config, self.task, self.tool_config = config, task, tool_config
+    def __init__(self, config, task, session, renderer, slots, family_slots, size=None):
+        self.config, self.task, self.session, self.renderer = config, task, session, renderer
+        self.slots, self.family_slots = slots, family_slots
         self.size = size or config.actor_rollout_ref.rollout.n
-        self.envs = []
 
-    async def make_envs(self, *, session=None, renderer=None):
-        if renderer is None:
-            from .runtime import make_renderer
+    async def make_envs(self):
+        return [PearEnv(self.config, self.task, self.session, self.renderer) for _ in range(self.size)]
 
-            renderer = await asyncio.to_thread(make_renderer, self.config)
-        if session is None:
-            session = EnvironmentSession(self.tool_config)
-        self.envs = [PearEnv(self.config, self.task, session, renderer) for _ in range(self.size)]
-        return self.envs
-
-    async def cleanup(self) -> None:
-        await asyncio.gather(*(env.close() for env in self.envs))
-
-    def logging_tags(self) -> list[str]:
+    def logging_tags(self):
         return [self.task.data_source]
 
 
 class PearSamplingClient:
-    """Add PEAR's budget, sampling parameters and training records to the Cookbook's Tinker sampler."""
+    """Apply PEAR's remaining episode budget and sampling parameters."""
 
-    def __init__(self, client, env: PearEnv, uid: str, member: int, restart: int, evaluation: bool) -> None:
+    def __init__(self, client, env):
         self.client, self.env = client, env
-        self.uid, self.member, self.restart, self.evaluation = uid, member, restart, evaluation
 
     async def sample(self, *, prompt, num_samples, sampling_params):
-        if num_samples != 1:
-            raise ValueError("each PEAR environment samples one independent answer")
-        config, trajectory = self.env.config, self.env.trajectory
-        seed = int.from_bytes(
-            hashlib.sha256(
-                f"{config.data.seed}:{self.uid}:{self.member}:{self.restart}:{len(trajectory.turns)}".encode()
-            ).digest()[:4],
-            "big",
-        ) % (2**31)
+        rollout = self.env.config.actor_rollout_ref.rollout
         params = sampling_params.model_copy(
             update={
                 "max_tokens": min(sampling_params.max_tokens, self.env.remaining),
-                "seed": seed,
-                "top_p": config.actor_rollout_ref.rollout.top_p,
-                "top_k": config.actor_rollout_ref.rollout.top_k,
+                "top_p": rollout.top_p,
+                "top_k": rollout.top_k,
             }
         )
-        response = await self.client.sample(prompt=prompt, num_samples=1, sampling_params=params)
-        sequence = response.sequences[0]
-        tokens, logprobs = sequence.tokens, sequence.logprobs
-        if logprobs is None or len(logprobs) != len(tokens):
-            raise ValueError("sampling must return one log probability per generated token")
-        if not self.evaluation and not sequence.sequence_id:
-            raise ValueError("stable_reinforce requires sampling with record_stability_info=True")
-        text = self.env.renderer.tokenizer.decode(tokens)
-        trajectory.turns.append(
-            Turn(
-                prompt,
-                tokens,
-                logprobs,
-                text,
-                prompt.length,
-                response.prompt_cache_hit_tokens,
-                sequence.sequence_id,
-            )
-        )
-        return response
+        return await self.client.sample(prompt=prompt, num_samples=num_samples, sampling_params=params)
 
 
-class EpisodeRollout:
-    MAX_RESTARTS = 2
+@dataclass(frozen=True)
+class PearRollout(RolloutStrategy):
+    """Collect Cookbook trajectories within PEAR's simulator limits."""
 
-    def __init__(self, config, renderer, sessions: dict[str, EnvironmentSession]) -> None:
-        self.config, self.renderer, self.sessions = config, renderer, sessions
+    async def execute(self, builder, policy):
+        envs = await builder.make_envs()
 
-    async def run(self, task: EpisodeTask, sampler, uid: str, member: int, evaluation: bool = False) -> Trajectory:
-        session = self.sessions[task.env_class]
-        for restart in range(self.MAX_RESTARTS + 1):
-            builder = PearEnvGroupBuilder(self.config, task, session.config, size=1)
-            [env] = await builder.make_envs(session=session, renderer=self.renderer)
-            policy = TinkerTokenCompleter(
-                PearSamplingClient(sampler, env, uid, member, restart, evaluation),
-                max_tokens=env.budget,
-                temperature=self.config.actor_rollout_ref.rollout.temperature,
-                context_window=self.config.actor_rollout_ref.rollout.max_model_len,
-            )
-            try:
-                await do_single_rollout(policy, env)
-                append_line(
-                    Path(self.config.run_dir) / "episodes.jsonl",
-                    json.dumps(
-                        {
-                            "group": uid,
-                            "member": member,
-                            "evaluation": evaluation,
-                            "episode": env.episode.record(),
-                            "end_reason": env.trajectory.end_reason.value,
-                            "generated_tokens": env.trajectory.generated_tokens,
-                            "sampling_requests": len(env.trajectory.turns),
-                            "prompt_tokens": sum(turn.prompt_tokens for turn in env.trajectory.turns),
-                            "cached_prompt_tokens": sum(turn.cached_prompt_tokens for turn in env.trajectory.turns),
-                        }
-                    ),
-                )
-                return env.trajectory
-            except EpisodeLost:
-                if restart == self.MAX_RESTARTS:
-                    raise
-            finally:
-                await builder.cleanup()
-        raise AssertionError("unreachable")
+        async def run(member):
+            async with builder.family_slots, builder.slots:
+                for attempt in range(3):
+                    env = envs[member]
+                    completer = TinkerTokenCompleter(
+                        PearSamplingClient(policy.sampling_client, env),
+                        max_tokens=env.budget,
+                        temperature=policy.temperature,
+                        context_window=env.config.actor_rollout_ref.rollout.max_model_len,
+                    )
+                    try:
+                        trajectory = await do_single_rollout(completer, env)
+                        append_line(
+                            Path(env.config.run_dir) / "episodes.jsonl",
+                            json.dumps(
+                                {
+                                    "episode": env.episode.record(),
+                                    "end_reason": env.end_reason.value,
+                                }
+                            ),
+                        )
+                        return trajectory
+                    except EpisodeLost:
+                        if attempt == 2:
+                            raise
+                        envs[member] = PearEnv(env.config, env.task, env.session, env.renderer)
+                    finally:
+                        await env.close()
+
+        async with asyncio.TaskGroup() as group:
+            jobs = [group.create_task(run(member)) for member in range(len(envs))]
+        return RolloutResult(trajectories=[job.result() for job in jobs], envs=envs, errors=[])

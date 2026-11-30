@@ -99,14 +99,18 @@ def test_a_checkpoint_without_its_run_s_config_is_not_merged(named_config, expor
     assert commands == []
 
 
-def test_tinker_run_exports_without_a_verl_config(export, tmp_path):
+@pytest.mark.parametrize("checkpoint_index", ["latest.json", "checkpoints.jsonl"])
+@pytest.mark.parametrize("checkpoint_location", ["run", "ckpt", "index"])
+def test_tinker_run_exports_without_a_verl_config(export, tmp_path, checkpoint_index, checkpoint_location):
     run = tmp_path / "tinker_run"
     (run / "ckpt").mkdir(parents=True)
-    (run / "ckpt/latest.json").write_text('{"model_path": "tinker://run/weights/step_1"}')
-    process, commands = export(run)
+    index = run / "ckpt" / checkpoint_index
+    index.touch()
+    checkpoint = {"run": run, "ckpt": run / "ckpt", "index": index}[checkpoint_location]
+    process, commands = export(checkpoint)
     assert process.returncode == 0, process.stdout + process.stderr
     assert commands == [
-        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {run} --output {tmp_path / 'model'} --format model"
+        f"PYTHONPATH={REPO} -m pear.utils.model_merger --tinker {checkpoint} --output {tmp_path / 'model'} --format model"
     ]
 
 

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import math
 import os
 import pkgutil
+import random
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
+import chz
 from omegaconf import OmegaConf
 from PIL import Image
+from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder
 
 from pear.agent_loop.tasks import load_tasks
 from pear.envs.session import EnvironmentSession
@@ -80,10 +85,22 @@ class LosslessRenderer:
         return replace(rendered, output=self._chunks(rendered.output, [message]))
 
 
-class PearDataset:
-    """Validated tasks for the rollout pool and evaluation."""
+@chz.chz
+class PearDatasetBuilder(RLDatasetBuilder):
+    config: dict
+    tool_configs: dict
 
-    def __init__(self, config, tool_configs: dict[str, dict], evaluation: bool = False) -> None:
+    async def __call__(self):
+        config = OmegaConf.create(self.config)
+        renderer = await asyncio.to_thread(make_renderer, config)
+        return PearDataset(config, self.tool_configs, renderer), None
+
+
+class PearDataset(RLDataset):
+    """PEAR episode files as Cookbook environment groups."""
+
+    def __init__(self, config, tool_configs, renderer, evaluation=False):
+        self.config, self.renderer = config, renderer
         paths = config.data.val_files if evaluation else config.data.train_files
         self.tasks = load_tasks(paths)
         if not self.tasks:
@@ -91,6 +108,34 @@ class PearDataset:
         for task in self.tasks:
             if task.env_class not in tool_configs:
                 raise ValueError(f"no environment configuration for {task.env_class}")
+        if not evaluation and config.data.get("shuffle", True):
+            random.Random(config.data.get("seed") or 0).shuffle(self.tasks)
+        self.batch_size = config.data.get("train_batch_size", 1)
+        self.slots = asyncio.Semaphore(config.tinker.max_sessions)
+        self.sessions = {name: EnvironmentSession(value) for name, value in tool_configs.items()}
+        self.family_slots = {
+            name: asyncio.Semaphore(session.env_class.session_cap(session.config) or config.tinker.max_sessions)
+            for name, session in self.sessions.items()
+        }
+
+    def __len__(self):
+        return math.ceil(len(self.tasks) / self.batch_size)
+
+    def group(self, task, size=None):
+        from .rollout import PearEnvGroupBuilder
+
+        return PearEnvGroupBuilder(
+            self.config,
+            task,
+            self.sessions[task.env_class],
+            self.renderer,
+            self.slots,
+            self.family_slots[task.env_class],
+            size,
+        )
+
+    def get_batch(self, index):
+        return [self.group(task) for task in self.tasks[index * self.batch_size : (index + 1) * self.batch_size]]
 
 
 class SimulatorRuntime:
@@ -99,8 +144,6 @@ class SimulatorRuntime:
     def __init__(self, config) -> None:
         self.config = config
         self.pools = []
-        self.sessions = {}
-        self.caps = {}
         self.connected = False
         log_dir = Path(config.run_dir).resolve() / "sim"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -132,8 +175,6 @@ class SimulatorRuntime:
             for name, config in self.tool_configs.items():
                 env_class = pkgutil.resolve_name(name)
                 self.pools.append(ServerPool.start(env_class, config))
-                self.sessions[name] = EnvironmentSession(config)
-                self.caps[name] = env_class.session_cap(config) or self.config.tinker.max_sessions
             return self
         except BaseException:
             self.__exit__(None, None, None)
