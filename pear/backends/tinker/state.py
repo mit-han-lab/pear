@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pickle
 import random
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import tinker
+
 from pear.utils.file_utils import write_text_atomically
 
 from .config import signature
 from .rollout import Trajectory
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -88,21 +93,34 @@ class Checkpoints:
         # Sampling exports are ephemeral; save_state persists model weights and optimizer state.
         saved = await client.save_state(f"step_{state.step:08d}")
         self._write_state(state)
-        write_text_atomically(
-            self.root / "latest.json",
-            json.dumps(
-                {
-                    "version": self.VERSION,
-                    "step": state.step,
-                    "model_path": saved.path,
-                    "signature": signature(self.config),
-                },
-                indent=2,
-            ),
+        metadata = json.dumps(
+            {
+                "version": self.VERSION,
+                "step": state.step,
+                "model_path": saved.path,
+                "signature": signature(self.config),
+            },
+            indent=2,
         )
+        # Keep the exact remote path: a resumed client can save under a different Tinker run.
+        write_text_atomically(self.root / f"step_{state.step:08d}.json", metadata)
+        write_text_atomically(self.root / "latest.json", metadata)
         old = sorted(self.root.glob("step_*.pkl"))[: -self.config.trainer.max_actor_ckpt_to_keep]
         for checkpoint in old:
+            reference = checkpoint.with_suffix(".json")
+            if reference.exists():
+                model_path = json.loads(reference.read_text())["model_path"]
+                try:
+                    await tinker.RestClient().delete_checkpoint_from_tinker_path(model_path)
+                except tinker.NotFoundError:
+                    pass  # A previous cleanup may have deleted it before the process stopped.
+                except Exception:
+                    logger.warning(
+                        "Could not delete checkpoint %s; will retry at the next save", model_path, exc_info=True
+                    )
+                    continue
             checkpoint.unlink()
+            reference.unlink(missing_ok=True)
         return saved.path
 
     def save_pending(self, state: RunState, groups: list[Group]) -> None:
