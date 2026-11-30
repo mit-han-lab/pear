@@ -11,13 +11,13 @@ import tinker
 from pear.eval.records import EvaluationRecords
 from pear.utils.file_utils import append_line, write_text_atomically
 
-from .loss import PearLoss, training_batches
+from .loss import training_batches
 from .pool import RolloutPool
 from .rollout import EpisodeRollout
 from .state import Checkpoints, RunState
 
 
-async def update_policy(client, batches, config, normalizer):
+async def update_policy(client, batches, config):
     """Submit bounded, ordered model work and one optimizer update for the whole statistical batch."""
     pending, metrics, optimizer = deque(), {"training_request_metrics": []}, None
     actor = config.actor_rollout_ref.actor
@@ -34,7 +34,7 @@ async def update_policy(client, batches, config, normalizer):
         result = await asyncio.shield(future)
         metrics["training_request_metrics"].append(dict(result.metrics))
         for key, value in result.metrics.items():
-            if (key.endswith(":sum") or key in {"loss", "score_correction"}) and type(value) in (int, float):
+            if (key.endswith(":sum") or key == "loss") and type(value) in (int, float):
                 metrics[key] = metrics.get(key, 0.0) + value
 
     try:
@@ -42,10 +42,7 @@ async def update_policy(client, batches, config, normalizer):
             if len(pending) >= config.tinker.train_inflight_requests:
                 await collect(pending.popleft())
             # The SDK orders forward/backward calls and optimizer requests on this client.
-            if config.tinker.objective == "stable_reinforce":
-                future = client.forward_backward(batch, "stable_reinforce", loss_fn_config={"kl_coeff": 0.0})
-            else:
-                future = PearLoss(normalizer).forward_backward(client, batch)
+            future = client.forward_backward(batch, "stable_reinforce", loss_fn_config={"kl_coeff": 0.0})
             pending.append(asyncio.ensure_future(future))
         optimizer = asyncio.ensure_future(client.optim_step(adam))
         while pending:
@@ -85,9 +82,8 @@ async def train(config, runtime, dataset, renderer, service, initial_model=None)
         raise ValueError(f"the training checkpoint must use LoRA rank {config.tinker.rank}; received {info.lora_rank}")
     if not restored:
         await checkpoints.save(client, state)
-    native = config.tinker.objective == "stable_reinforce"
-    sampler = await client.save_weights_and_get_sampling_client(kind="inflight", record_stability_info=native)
-    if restored and native:
+    sampler = await client.save_weights_and_get_sampling_client(kind="inflight", record_stability_info=True)
+    if restored:
         # Stability records belong to the previous service session. Restore the optimizer and task order,
         # then resample whole groups. Update only local state after the remote restore has succeeded.
         for suffix in ("episodes", "generated_tokens"):
@@ -106,10 +102,10 @@ async def train(config, runtime, dataset, renderer, service, initial_model=None)
                 break
             checkpoints.save_pending(state, groups)
             normalizer, batches = training_batches(groups, config)
-            loss_metrics = await update_policy(client, batches, config, normalizer)
+            loss_metrics = await update_policy(client, batches, config)
             # Publish before stamping newly dispatched groups with this version.
             pool.sampler = await client.save_weights_and_get_sampling_client(
-                kind="inflight", record_stability_info=native
+                kind="inflight", record_stability_info=True
             )
             state.step += 1
             pool.update_completed()

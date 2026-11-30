@@ -31,8 +31,8 @@ def load_config(mode: str, overrides: list[str]):
         },
         config.get("tinker", {}),
     )
-    if config.tinker.objective not in ("stable_reinforce", "pear"):
-        raise ValueError("tinker.objective must be stable_reinforce or pear")
+    if config.tinker.objective != "stable_reinforce":
+        raise ValueError("the Tinker backend uses stable_reinforce")
     if config.trainer.v1.sampler.max_inflight_sessions is not None:
         config.tinker.max_sessions = config.trainer.v1.sampler.max_inflight_sessions
     if not config.tinker.get("model_revision") or not config.tinker.get("renderer"):
@@ -94,16 +94,6 @@ def load_config(mode: str, overrides: list[str]):
             raise ValueError("Tinker requires PEAR's drop strategy for stale groups")
         if config.algorithm.filter_groups.metric != "reward":
             raise ValueError("Tinker filters groups by reward")
-        if config.tinker.objective == "pear":
-            k = rollout.topk_log_probs
-            if k < 1:
-                raise ValueError("the explicit PEAR loss requires sampler head probabilities")
-            if k > 20 and config.data.max_response_length * k > 1000:
-                raise ValueError(
-                    f"The explicit PEAR loss needs top-{k} sampling, which Tinker limits to "
-                    f"{1000 // k} generated tokens per request. Use the default tinker.objective=stable_reinforce "
-                    "for full-length generation, or explicitly reduce the reference objective's head width."
-                )
     # The existing simulator configs resolve their variables on the coordinator as well as on Ray workers.
     os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
     return config

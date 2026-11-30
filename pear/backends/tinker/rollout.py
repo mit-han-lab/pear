@@ -6,9 +6,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
 import tinker
-from tinker.types.topk_logprobs import MASK_LOGPROB
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.renderers.base import RenderContext
 from tinker_cookbook.rl.rollouts import do_single_rollout
@@ -27,8 +25,6 @@ class Turn:
     prompt: tinker.ModelInput
     tokens: list[int]
     logprobs: list[float]
-    head_ids: np.ndarray
-    head_logprobs: np.ndarray
     text: str
     prompt_tokens: int = 0
     cached_prompt_tokens: int = 0
@@ -213,38 +209,19 @@ class PearSamplingClient:
                 "top_k": config.actor_rollout_ref.rollout.top_k,
             }
         )
-        native = not self.evaluation and config.tinker.objective == "stable_reinforce"
-        k = config.actor_rollout_ref.rollout.topk_log_probs if not self.evaluation and not native else 0
-        response = await self.client.sample(
-            prompt=prompt, num_samples=1, sampling_params=params, topk_sample_logprobs=k
-        )
+        response = await self.client.sample(prompt=prompt, num_samples=1, sampling_params=params)
         sequence = response.sequences[0]
         tokens, logprobs = sequence.tokens, sequence.logprobs
         if logprobs is None or len(logprobs) != len(tokens):
             raise ValueError("sampling must return one log probability per generated token")
-        if native and not sequence.sequence_id:
+        if not self.evaluation and not sequence.sequence_id:
             raise ValueError("stable_reinforce requires sampling with record_stability_info=True")
-        head_ids = np.empty((len(tokens), 0), dtype=np.int32)
-        head_logprobs = np.empty((len(tokens), 0), dtype=np.float32)
-        if k:
-            heads = sequence.topk_logprobs_np
-            if (
-                heads is None
-                or heads.token_ids.shape != (len(tokens), k)
-                or heads.logprobs.shape != (len(tokens), k)
-                or np.any((heads.token_ids == 0) & (heads.logprobs == MASK_LOGPROB))
-            ):
-                raise ValueError(f"PEAR requires {k} sampler head probabilities per generated token")
-            # Keep the SDK's compact arrays: a batch can contain millions of sampled positions.
-            head_ids, head_logprobs = heads.token_ids, heads.logprobs
         text = self.env.renderer.tokenizer.decode(tokens)
         trajectory.turns.append(
             Turn(
                 prompt,
                 tokens,
                 logprobs,
-                head_ids,
-                head_logprobs,
                 text,
                 prompt.length,
                 response.prompt_cache_hit_tokens,

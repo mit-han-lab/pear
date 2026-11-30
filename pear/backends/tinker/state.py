@@ -124,24 +124,23 @@ class Checkpoints:
         return saved.path
 
     def save_pending(self, state: RunState, groups: list[Group]) -> None:
-        """Save pending tasks, and replayable trajectories, against the preceding saved optimizer."""
+        """Save pending tasks against the preceding saved optimizer."""
         meta = self.reference()
         if meta is not None and meta["step"] == state.step:
             self._write_state(replace(state, groups=[*groups, *state.groups]))
 
     def _write_state(self, state: RunState) -> None:
-        if self.config.tinker.objective == "stable_reinforce":
-            # Native stability records cannot cross service sessions. Keep task order and counts without
-            # serializing prompts, camera frames or tokens that must be sampled again on resume.
-            pending = [t for group in state.groups for t in group.trajectories if t is not None]
-            counters = dict(state.counters)
-            counters["pending_episodes"] = len(pending)
-            counters["pending_generated_tokens"] = sum(t.generated_tokens for t in pending)
-            state = replace(
-                state,
-                groups=[replace(g, trajectories=[None] * len(g.trajectories)) for g in state.groups],
-                counters=counters,
-            )
+        # Stability records cannot cross service sessions. Keep task order and counts without
+        # serializing prompts, camera frames or tokens that must be sampled again on resume.
+        pending = [t for group in state.groups for t in group.trajectories if t is not None]
+        counters = dict(state.counters)
+        counters["pending_episodes"] = len(pending)
+        counters["pending_generated_tokens"] = sum(t.generated_tokens for t in pending)
+        state = replace(
+            state,
+            groups=[replace(g, trajectories=[None] * len(g.trajectories)) for g in state.groups],
+            counters=counters,
+        )
         self._write_pickle(self.root / f"step_{state.step:08d}.pkl", state)
 
     @staticmethod

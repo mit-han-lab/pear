@@ -18,7 +18,6 @@ def checkpoint_store(tmp_path, monkeypatch):
     config = OmegaConf.create(
         {
             "trainer": {"default_local_dir": str(tmp_path), "max_actor_ckpt_to_keep": 2},
-            "tinker": {"objective": "stable_reinforce"},
         }
     )
     monkeypatch.setattr("pear.backends.tinker.state.signature", lambda config: "recipe")

@@ -84,10 +84,6 @@ advantages, filtering, token masking, batch-wide normalization and update schedu
 sampler KL penalty is disabled. StableReinforce is a different loss implementation from PEAR's explicit score
 correction, so this does not guarantee identical updates or learning results.
 
-For explicit-loss comparisons, set `tinker.objective=pear`. This path exports sampler head probabilities;
-top-32 currently limits each request to 31 generated tokens. Full-length reference sampling requires explicitly
-setting `actor_rollout_ref.rollout.topk_log_probs` to at most 20, changing the correction's head width.
-
 Install the optional coordinator environment and authenticate:
 
 ```bash
