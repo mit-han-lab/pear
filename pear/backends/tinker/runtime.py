@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import itertools
+import json
 import math
 import os
 import pkgutil
 import random
-from dataclasses import replace
-from functools import lru_cache
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import chz
@@ -15,29 +16,52 @@ from omegaconf import OmegaConf
 from PIL import Image
 from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder
 
-from pear.agent_loop.tasks import load_tasks
-from pear.envs.session import EnvironmentSession
+from .session import EnvironmentSession
+
+
+@dataclass(frozen=True)
+class EpisodeTask:
+    env_class: str
+    env_args: dict
+    data_source: str
+
+
+def parse_range(ranges: str) -> list[int]:
+    """Comma-separated numbers and inclusive ranges, in their original order."""
+    numbers = []
+    for part in ranges.split(","):
+        if "-" in part:
+            first, last = part.split("-")
+            numbers.extend(range(int(first), int(last) + 1))
+        elif part.strip():
+            numbers.append(int(part))
+    return numbers
+
+
+def load_tasks(paths: list[str | Path]) -> list[EpisodeTask]:
+    """Expand episode files in order; repeated files retain their curriculum weight."""
+    tasks = []
+    for path in paths:
+        with open(path) as file:
+            spec = json.load(file)
+        for product in spec["env"] if isinstance(spec["env"], list) else [spec["env"]]:
+            keys = list(product)
+            values = [parse_range(v) if isinstance(v, str) else list(v) for v in product.values()]
+            for combination in itertools.product(*values):
+                env_args = dict(zip(keys, combination))
+                tasks.append(EpisodeTask(spec["env_class"], env_args, str(env_args[spec["data_source"]])))
+    return tasks
 
 
 def make_renderer(config):
-    if not config.tinker.model_revision:
-        raise ValueError("set model_revision to the Hugging Face commit for the service model's assets")
-    return _renderer(
-        config.tinker.base_model,
-        config.tinker.model_revision,
-        config.tinker.renderer,
-    )
-
-
-@lru_cache
-def _renderer(model: str, revision: str, name: str):
     from tinker_cookbook.renderers import get_renderer
     from transformers import AutoImageProcessor, AutoTokenizer
 
+    model, revision = config.tinker.base_model, config.tinker.model_revision
     asset_model = model.split(":")[0]
     tokenizer = AutoTokenizer.from_pretrained(asset_model, revision=revision)
     processor = AutoImageProcessor.from_pretrained(asset_model, revision=revision)
-    return LosslessRenderer(get_renderer(name, tokenizer, processor, model_name=model))
+    return LosslessRenderer(get_renderer(config.tinker.renderer, tokenizer, processor, model_name=model))
 
 
 class LosslessRenderer:
@@ -147,13 +171,13 @@ class SimulatorRuntime:
         log_dir.mkdir(parents=True, exist_ok=True)
         os.environ["PEAR_LOG_DIR"] = str(log_dir)
         self.tool_configs = {}
-        for path in [config.actor_rollout_ref.rollout.multi_turn.tool_config_path]:
-            for tool in OmegaConf.to_container(OmegaConf.load(path), resolve=True)["tools"]:
-                entry = dict(tool["config"])
-                name = entry["env_class"]
-                if name in self.tool_configs:
-                    raise ValueError(f"duplicate environment configuration: {name}")
-                self.tool_configs[name] = entry
+        path = config.actor_rollout_ref.rollout.multi_turn.tool_config_path
+        for tool in OmegaConf.to_container(OmegaConf.load(path), resolve=True)["tools"]:
+            entry = tool["config"]
+            name = entry["env_class"]
+            if name in self.tool_configs:
+                raise ValueError(f"duplicate environment configuration: {name}")
+            self.tool_configs[name] = entry
 
     def __enter__(self):
         import ray

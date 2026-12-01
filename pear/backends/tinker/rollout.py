@@ -13,7 +13,7 @@ from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, InitialObservationOverflow, StepResult
 
 from pear.agent_loop.episode import EndReason, Episode
-from pear.agent_loop.protocol import InvalidAction, JsonBlockProtocol, NoToolCall
+from pear.agent_loop.protocol import InvalidAction, JsonBlockProtocol
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
 
@@ -105,10 +105,18 @@ class PearEnv(Env):
         # Budget exhaustion precedes parsing and execution, including a valid action at the final token.
         if len(action) == remaining:
             return self._finish(EndReason.BUDGET)
+        think_end = self.config.tinker.think_end
+        answer = text.rpartition(think_end)[2] if think_end else text
+        blocks = JsonBlockProtocol.JSON_BLOCK_PATTERN.findall(answer)
+        if not blocks:
+            return self._finish(EndReason.PARSE)
         try:
-            parsed = json.loads(JsonBlockProtocol.parse(text, self.config.tinker.think_end))
+            parsed = json.loads(blocks[-1])
+        except json.JSONDecodeError:
+            return self._finish(EndReason.PARSE)
+        try:
             content, result = await self.session.step(self.episode, parsed)
-        except (NoToolCall, InvalidAction):
+        except InvalidAction:
             return self._finish(EndReason.PARSE)
         self.episode.update(result)
         if self.episode.done:

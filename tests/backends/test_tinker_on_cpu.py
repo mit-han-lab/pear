@@ -16,9 +16,9 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
     from pathlib import Path
     from unittest.mock import AsyncMock, patch
 
-    from pear.agent_loop.tasks import load_tasks
-    from pear.backends.tinker import train as backend
-    from pear.backends.tinker.config import load_config
+    from pear.backends.tinker import __main__ as backend
+    from pear.backends.tinker.__main__ import load_config
+    from pear.backends.tinker.runtime import load_tasks
 
     root = Path(__file__).resolve().parents[2]
     model_dir = root / "examples/models/qwen3_8_27b_pear"
@@ -294,7 +294,7 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
 
     from tinker_cookbook.checkpoint_utils import get_last_checkpoint
 
-    from pear.backends.tinker.train import train
+    from pear.backends.tinker.__main__ import train
 
     rig = cookbook_rig
     rig.config.tinker.load_checkpoint_path = initial_checkpoint
@@ -352,3 +352,37 @@ async def test_cookbook_cancellation_releases_simulator_slots(cookbook_rig):
         await job
     assert not rig.trace.active
     assert dataset.slots._value == 3 and dataset.family_slots["A"]._value == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,tokens,reason",
+    [
+        ('```json\n{"move": 1}\n```</think>```json\n{"move": 2}\n```', 3, "env"),
+        ('```json\n{"move": 1}\n```\n```json\n{"move": 2}\n```', 3, "env"),
+        ('```json\n{"move": 2}\n```</think>no action', 3, "parse"),
+        ('```json\n{"move": invalid}\n```', 3, "parse"),
+        ("no action", 3, "parse"),
+        ('```json\n{"move": 2}\n```', 12, "budget"),
+    ],
+)
+async def test_only_the_final_answer_action_within_budget_reaches_the_simulator(cookbook_rig, answer, tokens, reason):
+    from unittest.mock import AsyncMock
+
+    from pear.backends.tinker.runtime import PearDataset
+
+    rig = cookbook_rig
+    dataset = PearDataset(rig.config, rig.tool_configs, rig.renderer)
+    env = (await dataset.get_batch(0)[0].make_envs())[0]
+    env.session.step = AsyncMock(return_value=(None, {"done": True, "actions": [{"move": 2}], "rewards": [1]}))
+    rig.renderer.tokenizer.decode.return_value = answer
+    try:
+        await env.initial_observation()
+        result = await env.step([4] * tokens)
+        assert result.episode_done and env.end_reason.value == reason
+        if reason == "env":
+            env.session.step.assert_awaited_once_with(env.episode, {"move": 2})
+        else:
+            env.session.step.assert_not_awaited()
+    finally:
+        await env.close()

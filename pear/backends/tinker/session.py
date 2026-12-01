@@ -15,12 +15,11 @@ from pear.utils.file_utils import append_line
 
 
 class EnvironmentSession:
-    """An environment family's episode interface, independent of the training and sampling backend: its client's
-    actions, the protocol's prompts and observations, and the call log shared by all episodes on the client."""
+    """Use PEAR's simulator clients and conversation protocol without importing veRL tools."""
 
     # the protocol every family shares: {environment} takes the family's facts as an ENVIRONMENT section, {instruction}
     # the episode's task
-    SYSTEM_PROMPT_TEMPLATE = Path(__file__).with_name("system_prompt.md").read_text()
+    SYSTEM_PROMPT_TEMPLATE = (Path(__file__).resolve().parents[2] / "envs/system_prompt.md").read_text()
     # repeated every turn: without it the model drops the json block
     REMINDER = "The current camera frames follow. End your response with one json block containing the next action."
 

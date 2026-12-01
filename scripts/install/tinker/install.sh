@@ -12,6 +12,6 @@ export UV_CONSTRAINT=$INSTALL_DIR/tinker/constraints.txt
 
 require_tools curl getent tar sha256sum
 install_uv
-create_environment "$TINKER_ENV" "$TINKER_PYTHON_VERSION"
+create_environment "$TINKER_ENV" "$VERL_PYTHON_VERSION"
 uv pip install --python "$PYTHON" --torch-backend=cpu -r "$ROOT/pyproject.toml" --extra tinker
 uv pip install --python "$PYTHON" --no-deps -e "$ROOT"

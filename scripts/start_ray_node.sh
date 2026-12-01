@@ -80,8 +80,9 @@ configure_gpu_machine() {
 # A RoboDojo simulator machine, inside the Isaac container: the Apps run the image's
 # Python, the machine's Ray the environment install.sh built for it, at its resolved path, which the container mounts.
 configure_robodojo_machine() {
+  : "${HEAD_ADDRESS:?the address of the head}"
   SIM_RUNTIME_DIR=$(readlink -f "${SIM_RUNTIME_DIR:-$WORK_DIR/robodojo_runtime}")
-  simulator_ray "$WORK_DIR/envs/robodojo"
+  RAY=$(readlink -f "${RAY_ENV:-$WORK_DIR/envs/robodojo}/bin")/ray
   ROBODOJO_ROOT=$(readlink -f "${ROBODOJO_ROOT:-$SIM_RUNTIME_DIR/RoboDojo}")
   export ROBODOJO_ROOT
   export ROBODOJO_KIT_EXTS_DIR=$SIM_RUNTIME_DIR/kit_exts
@@ -120,7 +121,7 @@ install_graphics_libraries() {
 # environment, the machine's Ray is the training's.
 configure_robolab_machine() {
   local path
-  simulator_ray "$VERL_ENV"
+  : "${HEAD_ADDRESS:?the address of the head}"
   SIM_RUNTIME_DIR=$(readlink -f "${SIM_RUNTIME_DIR:-$WORK_DIR/robolab_runtime}")
   export ROBOLAB_PYTHON=${ROBOLAB_PYTHON:-$WORK_DIR/envs/robolab/bin/python}
   export ROBOLAB_LOCAL_DIR=${ROBOLAB_LOCAL_DIR:-$LOCAL_DIR/robolab_sim}
@@ -140,24 +141,11 @@ configure_robolab_machine() {
   offer_simulator_resources
 }
 
-# Keep each simulator's existing Ray environment unless the caller selects another one.
-simulator_ray() {
-  RAY=${RAY_ENV:-$1}/bin/ray
-}
-
 # What a simulator machine offers: no CPU slots, so that the training's processes go to the training's own machines,
 # and the object store of a simulator machine.
 offer_simulator_resources() {
   NUM_CPUS=0
   OBJECT_STORE_GB=$SIM_OBJECT_STORE_GB
-}
-
-check_libero_capacity() {
-  if ! [[ $NUM_CPUS =~ ^[0-9]+$ && $LIBERO_SERVERS_PER_NODE =~ ^[0-9]+$ ]] ||
-    [ "$LIBERO_SERVERS_PER_NODE" -gt "$NUM_CPUS" ]; then
-    echo "LIBERO_SERVERS_PER_NODE must fit the offered CPU slots" >&2
-    exit 1
-  fi
 }
 
 configure_cpu_machine() {
@@ -169,7 +157,11 @@ configure_cpu_machine() {
   else
     LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-0}
   fi
-  check_libero_capacity
+  if ! [[ $NUM_CPUS =~ ^[0-9]+$ && $LIBERO_SERVERS_PER_NODE =~ ^[0-9]+$ ]] ||
+    [ "$LIBERO_SERVERS_PER_NODE" -gt "$NUM_CPUS" ]; then
+    echo "LIBERO_SERVERS_PER_NODE must fit the offered CPU slots" >&2
+    exit 1
+  fi
   RESOURCES="{\"libero\": $LIBERO_SERVERS_PER_NODE}"
   RAY_PYTHONPATH=$RAY_PYTHONPATH:$ROOT
 }
@@ -206,11 +198,6 @@ case "$ROLE" in
     ;;
 esac
 
-if [ "${LIBERO_SERVERS_PER_NODE:-0}" -gt 0 ]; then
-  export LIBERO_PYTHON=${LIBERO_PYTHON:-$WORK_DIR/envs/libero/bin/python}
-  export LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-$WORK_DIR/envs/libero/etc/libero}
-  export LIBERO_MESA_DIR=${LIBERO_MESA_DIR:-$WORK_DIR/envs/mesa}
-fi
 export USER=${USER:-$(id -un)}
 
 # No dashboard and no Ray Client on the head: `ray start --head` waits at most 30 s for the raylet, which starts only

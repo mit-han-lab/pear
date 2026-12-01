@@ -29,7 +29,7 @@ case "$ENVIRONMENT" in
     INDEX_ARGS=(--torch-backend "$CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL")
     ;;
   tinker)
-    PYTHON_VERSION=$TINKER_PYTHON_VERSION
+    PYTHON_VERSION=$VERL_PYTHON_VERSION
     INDEX_ARGS=(--torch-backend cpu)
     ;;
   libero)

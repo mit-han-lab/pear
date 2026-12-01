@@ -3,18 +3,79 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from contextlib import closing
 from pathlib import Path
 
 from omegaconf import OmegaConf
+from tinker_cookbook.rl import train as cookbook
 
 from pear.utils.file_lock import FileLock
 from pear.utils.file_utils import write_text_atomically
 
-from .config import load_config
-from .runtime import SimulatorRuntime
-from .train import train
+from .rollout import PearRollout
+from .runtime import PearDatasetBuilder, SimulatorRuntime
+
+
+def load_config(overrides: list[str]):
+    root = Path(__file__).resolve().parents[2]
+    layers = [OmegaConf.load(root / "configs" / f"{name}.yaml") for name in ("base", "training")]
+    options = OmegaConf.from_dotlist([arg.lstrip("+") for arg in overrides])
+    for layer in layers:
+        layer.pop("defaults", None)
+        layer.pop("hydra", None)
+    config = OmegaConf.merge(*layers, options)
+    config.tinker = OmegaConf.merge(
+        {"rank": 32, "max_sessions": 64, "sampling_steps_ahead": 1},
+        config.tinker,
+    )
+    if config.trainer.v1.sampler.max_inflight_sessions is not None:
+        config.tinker.max_sessions = config.trainer.v1.sampler.max_inflight_sessions
+    if not config.tinker.get("model_revision") or not config.tinker.get("renderer"):
+        raise ValueError("the model recipe must supply Tinker's model revision and renderer")
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.max_model_len < config.data.max_prompt_length + config.data.max_response_length:
+        raise ValueError("max_model_len must accommodate the prompt and response budgets")
+    if min(config.tinker.rank, config.tinker.max_sessions, rollout.n) < 1:
+        raise ValueError("Tinker rank, session capacity and group size must be positive")
+    if config.data.train_batch_size < 1:
+        raise ValueError("train_batch_size must be positive")
+    os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
+    return config
+
+
+async def train(config, tool_configs):
+    await cookbook.main(
+        cookbook.Config(
+            dataset_builder=PearDatasetBuilder(
+                config=OmegaConf.to_container(config, resolve=False),
+                tool_configs=tool_configs,
+            ),
+            model_name=config.tinker.base_model,
+            renderer_name=config.tinker.renderer,
+            recipe_name="pear",
+            log_path=config.trainer.default_local_dir,
+            learning_rate=config.actor_rollout_ref.actor.optim.lr,
+            lora_rank=config.tinker.rank,
+            load_checkpoint_path=config.tinker.get("load_checkpoint_path"),
+            max_tokens=config.data.max_response_length,
+            temperature=config.actor_rollout_ref.rollout.temperature,
+            max_steps=config.trainer.total_training_steps,
+            num_epochs=config.trainer.total_epochs,
+            save_every=config.trainer.save_freq,
+            eval_every=0,
+            remove_constant_reward_groups=config.algorithm.filter_groups.enable,
+            loss_fn_config={"kl_coeff": 0.0},
+            rollout_error_tolerance=PearRollout(),
+            async_config=cookbook.AsyncConfig(
+                groups_per_batch=config.data.train_batch_size,
+                sampling_steps_ahead=config.tinker.sampling_steps_ahead,
+            ),
+            wandb_project=config.trainer.project_name if "wandb" in config.trainer.logger else None,
+            wandb_name=config.trainer.experiment_name,
+        )
+    )
 
 
 def main():

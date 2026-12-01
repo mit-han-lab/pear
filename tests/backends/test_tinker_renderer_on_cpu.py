@@ -15,7 +15,7 @@ tinker = pytest.importorskip("tinker")
 pytest.importorskip("tinker_cookbook")
 
 from pear.backends.tinker.rollout import Conversation
-from pear.backends.tinker.runtime import _renderer, make_renderer
+from pear.backends.tinker.runtime import make_renderer
 
 
 @pytest.fixture
@@ -32,9 +32,7 @@ def assets(monkeypatch):
     ]
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", loads[0])
     monkeypatch.setattr(AutoImageProcessor, "from_pretrained", loads[1])
-    _renderer.cache_clear()
-    yield loads
-    _renderer.cache_clear()
+    return loads
 
 
 def test_production_renderer_preserves_camera_pixels_order_and_token_positions(assets):
