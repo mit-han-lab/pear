@@ -16,8 +16,8 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
     from pathlib import Path
     from unittest.mock import AsyncMock, patch
 
-    from pear.backends.tinker import __main__ as backend
-    from pear.backends.tinker.__main__ import load_config
+    from pear.backends.tinker import main as backend
+    from pear.backends.tinker.main import load_config
     from pear.backends.tinker.runtime import load_tasks
 
     root = Path(__file__).resolve().parents[2]
@@ -50,7 +50,7 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
         text=True,
     )
     module, name, *overrides = json.loads(process.stdout)
-    assert (module, name) == ("-m", "pear.backends.tinker")
+    assert (module, name) == ("-m", "pear.backends.tinker.main")
     with patch.dict(os.environ):
         config = load_config(overrides)
         assert os.environ["LIBERO_PYTHON"] == str(tmp_path / "envs/libero/bin/python")
@@ -294,7 +294,7 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
 
     from tinker_cookbook.checkpoint_utils import get_last_checkpoint
 
-    from pear.backends.tinker.__main__ import train
+    from pear.backends.tinker.main import train
 
     rig = cookbook_rig
     rig.config.tinker.load_checkpoint_path = initial_checkpoint

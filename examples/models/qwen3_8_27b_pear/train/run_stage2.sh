@@ -125,7 +125,7 @@ export RAY_ADDRESS=${RAY_ADDRESS:-auto}
 export PEAR_LOG_DIR
 if [ "$BACKEND" = tinker ]; then
   TRAIN_PYTHON=${TINKER_ENV:-$WORK_DIR/envs/tinker}/bin/python
-  TRAIN_MODULE=pear.backends.tinker
+  TRAIN_MODULE=pear.backends.tinker.main
 else
   ROLLOUT_ARGS+=(
     actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES"
