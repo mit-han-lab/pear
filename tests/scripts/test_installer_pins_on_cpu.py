@@ -11,7 +11,6 @@ INSTALL_DIR = REPO / "scripts/install"
 # constraints.txt: a simulator environment's is under sim/
 ENVIRONMENT_DIRS = {
     "verl": INSTALL_DIR / "verl",
-    "tinker": INSTALL_DIR / "tinker",
     "server": INSTALL_DIR / "server",
     "libero": INSTALL_DIR / "sim/libero",
     "libero_plus": INSTALL_DIR / "sim/libero_plus",
@@ -90,14 +89,15 @@ def test_every_pin_carries_the_hashes_of_its_files(environment):
     assert constraints.names_without_hash == PINS_WITHOUT_HASH.get(environment, set())
 
 
-def test_every_extra_of_pyproject_is_installed_at_the_pins_of_an_environment():
-    assert set(EXTRAS) == set(ENVIRONMENT_BY_EXTRA)
+def test_every_extra_has_an_installation_path():
+    # Tinker is installed directly from its extra; the other environments use scripts/install.sh.
+    assert set(EXTRAS) == set(ENVIRONMENT_BY_EXTRA) | {"tinker"}
 
 
 @pytest.mark.parametrize(("extra", "environment"), ENVIRONMENT_BY_EXTRA.items())
 def test_every_package_of_an_extra_is_pinned_in_the_environment_it_is_installed_at(extra, environment):
     # a requirement's name, without the extras it asks of the package and its marker
-    package_names = {PinFile.normalized(re.split(r"[\[;<>=!~\s]", name)[0]) for name in EXTRAS[extra]}
+    package_names = {PinFile.normalized(re.split(r"[\[;\s]", name)[0]) for name in EXTRAS[extra]}
     assert package_names <= set(PinFile.of_environment(environment))
 
 
