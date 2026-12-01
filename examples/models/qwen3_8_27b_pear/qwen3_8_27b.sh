@@ -23,6 +23,26 @@ model_image_tokens() {
   echo $((columns * rows))
 }
 
+if [ "${1:-}" = tinker ]; then
+  MODEL_ARGS=(
+    tinker.base_model="$MODEL_REPO:peft:262144"
+    tinker.model_revision="$MODEL_REVISION"
+    tinker.renderer=qwen3_8_xhigh_reasoning
+    'tinker.think_end=</think>'
+  )
+  if [ -n "$MODEL" ]; then
+    if [[ "$MODEL" != tinker://*/weights/* ]]; then
+      echo "MODEL must be a Tinker training checkpoint: tinker://.../weights/..." >&2
+      exit 1
+    fi
+    MODEL_ARGS+=(tinker.load_checkpoint_path="$MODEL")
+  fi
+  MODEL_ROLLOUT_ARGS=()
+  MODEL_TRAINING_ARGS=()
+  return
+fi
+MODEL=${MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}
+
 # 4 x GB300 per machine: two TP2 replicas per rollout machine on vLLM's own prefix cache, the actor as FSDP 4 x Ulysses
 # SP 4 with FlashAttention-4. One FSDP shard group per machine keeps FSDP and Ulysses traffic on its NVLink, the
 # machines all-reduce over InfiniBand.

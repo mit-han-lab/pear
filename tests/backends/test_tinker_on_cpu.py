@@ -7,7 +7,8 @@ pytest.importorskip("tinker_cookbook")
 
 
 @pytest.mark.asyncio
-async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", [1, 2, 3])
+async def test_training_stages_share_the_curriculum_without_model_gpu_settings(tmp_path, monkeypatch, stage):
     import json
     import os
     import subprocess
@@ -15,6 +16,7 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     from pathlib import Path
     from unittest.mock import AsyncMock, patch
 
+    from pear.agent_loop.tasks import load_tasks
     from pear.backends.tinker import train as backend
     from pear.backends.tinker.config import load_config
 
@@ -29,13 +31,18 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
         "WORK_DIR": str(tmp_path),
         "RUN": str(tmp_path / "run"),
         "TINKER_ENV": str(python.parent.parent),
+        "BACKEND": "tinker",
     }
+    checkpoint = None if stage == 1 else f"tinker://stage{stage - 1}/weights/final"
+    if checkpoint:
+        env["MODEL"] = checkpoint
+    if stage == 3:
+        env.update(ROBODOJO_SERVER_N="2", ROBODOJO_APPS_PER_GPU="12")
     process = subprocess.run(
         [
             "bash",
-            str(model_dir / "train/run_tinker.sh"),
+            str(model_dir / f"train/run_stage{stage}.sh"),
             "actor_rollout_ref.actor.optim.lr=2e-6",
-            "tinker.load_checkpoint_path=tinker://test/weights/previous",
         ],
         env=env,
         check=True,
@@ -47,6 +54,17 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     with patch.dict(os.environ):
         config = load_config(overrides)
         assert os.environ["LIBERO_PYTHON"] == str(tmp_path / "envs/libero/bin/python")
+        tools = OmegaConf.to_container(
+            OmegaConf.load(config.actor_rollout_ref.rollout.multi_turn.tool_config_path), resolve=True
+        )["tools"]
+    tasks = load_tasks(config.data.train_files)
+    assert len(tasks) == {1: 1500, 2: 2000, 3: 3968}[stage]
+    assert {task.env_class for task in tasks} == {tool["config"]["env_class"] for tool in tools}
+    if stage == 3:
+        assert len(config.data.train_files) == 7 and len(set(config.data.train_files[1:])) == 1
+        simulator = tools[1]["config"]
+        assert int(simulator["server_n"]) == 2 and int(simulator["apps_per_gpu"]) == 12
+        assert int(simulator["response_budget"]) == 160000
     main = AsyncMock()
     monkeypatch.setattr(backend.cookbook, "main", main)
     await backend.train(config, {})
@@ -58,9 +76,12 @@ async def test_training_recipe_needs_no_model_gpu_settings(tmp_path, monkeypatch
     )
     assert recipe.model_name == metadata["MODEL_REPO"] + ":peft:262144"
     assert config.tinker.model_revision == metadata["MODEL_REVISION"]
-    assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == "tinker://test/weights/previous"
-    assert recipe.max_tokens == 160000 and recipe.async_config.groups_per_batch == 128
-    assert config.actor_rollout_ref.rollout.max_model_len == 164096
+    assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == checkpoint
+    assert recipe.max_tokens == (160000 if stage == 1 else 256000)
+    assert recipe.async_config.groups_per_batch == 128 and config.actor_rollout_ref.rollout.n == 8
+    assert config.actor_rollout_ref.rollout.max_model_len == 4096 + recipe.max_tokens
+    assert "n_gpus_per_node" not in config.trainer and "nnodes" not in config.actor_rollout_ref.rollout
+    assert "VERL_USE_EXTERNAL_MODULES" not in config.ray_kwargs.ray_init.runtime_env.env_vars
     assert all(Path(path).is_file() for path in config.data.train_files)
     assert Path(config.actor_rollout_ref.rollout.multi_turn.tool_config_path).is_file()
 
