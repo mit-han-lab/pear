@@ -99,6 +99,8 @@ class MotionController:
             rewards.append(float(reward))
             if done:
                 return self.observation, actions, rewards, True, "done"
+            if len(actions) == budget:
+                break  # the episode ends even if this step also reaches the motion target
             outcome = self._step_outcome()
             if outcome is not None:
                 return self.observation, actions, rewards, False, outcome
