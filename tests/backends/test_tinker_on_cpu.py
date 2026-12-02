@@ -79,6 +79,7 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
     assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == checkpoint
     assert recipe.max_tokens == (160000 if stage == 1 else 256000)
     assert recipe.async_config.groups_per_batch == 128 and config.actor_rollout_ref.rollout.n == 8
+    assert recipe.async_config.require_full_batches
     assert config.actor_rollout_ref.rollout.max_model_len == 4096 + recipe.max_tokens
     assert "n_gpus_per_node" not in config.trainer and "nnodes" not in config.actor_rollout_ref.rollout
     assert "VERL_USE_EXTERNAL_MODULES" not in config.ray_kwargs.ray_init.runtime_env.env_vars
@@ -103,18 +104,24 @@ def cookbook_rig(tmp_path, monkeypatch):
     from pear.backends.tinker import runtime
     from pear.sim.env import EpisodeLost
 
-    trace = NS(active={}, peak=0, family_peak=Counter(), opened=Counter(), lost=False)
+    trace = NS(active={}, peak=0, family_peak=Counter(), opened=Counter(), lost=False, constant_tasks={0})
     renderer = Mock()
     renderer.tokenizer.encode.return_value = [42]
     renderer.tokenizer.decode.return_value = '```json\n{"move": 1}\n```'
     image = io.BytesIO()
     Image.new("RGB", (16, 16), "red").save(image, format="PNG")
-    renderer.build_generation_prompt.return_value = tinker.ModelInput(
-        chunks=[
-            tinker.EncodedTextChunk(tokens=[1, 2, 3]),
-            tinker.types.ImageChunk(data=image.getvalue(), format="png", expected_tokens=4),
-        ]
-    )
+
+    def render_prompt(messages):
+        # Put the task ID in the prompt so the optimizer's actual inputs identify its curriculum groups.
+        task = int(messages[-1]["content"][0]["text"])
+        return tinker.ModelInput(
+            chunks=[
+                tinker.EncodedTextChunk(tokens=[1, 2, task]),
+                tinker.types.ImageChunk(data=image.getvalue(), format="png", expected_tokens=4),
+            ]
+        )
+
+    renderer.build_generation_prompt.side_effect = render_prompt
     renderer.render_message.return_value = NS(
         header=tinker.EncodedTextChunk(tokens=[7]),
         output=[tinker.EncodedTextChunk(tokens=[8])],
@@ -136,18 +143,19 @@ def cookbook_rig(tmp_path, monkeypatch):
             trace.active[episode.uid] = family
             trace.peak = max(trace.peak, len(trace.active))
             trace.family_peak[family] = max(trace.family_peak[family], list(trace.active.values()).count(family))
-            return [{"type": "text", "text": "observe"}], {"done": False}
+            return [{"type": "text", "text": str(task)}], {"done": False}
 
         def system_prompt(self, result):
             return "Move the robot."
 
         async def step(self, episode, action):
-            if episode.env_args["task"] == 0 and not trace.lost:
+            task = episode.env_args["task"]
+            if task == 0 and not trace.lost:
                 trace.lost = True
                 raise EpisodeLost("restart this episode")
             await asyncio.sleep(0.003)
             done = episode.num_chunks == 1
-            reward = int(done and episode.env_args["task"] != 0 and self.members[episode.uid] % 2)
+            reward = int(done and task not in trace.constant_tasks and self.members[episode.uid] % 2)
             return [{"type": "text", "text": "observe again"}], {"done": done, "actions": [action], "rewards": [reward]}
 
         async def close(self, episode):
@@ -287,10 +295,15 @@ def cookbook_rig(tmp_path, monkeypatch):
     return NS(config=config, tool_configs=tool_configs, renderer=renderer, client=client, service=service, trace=trace)
 
 
+def trained_tasks(batch):
+    return [datum.model_input.chunks[0].tokens[2] for datum in batch]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial_checkpoint", [None, "tinker://test/weights/previous"])
 async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_rig, initial_checkpoint):
     import asyncio
+    from collections import Counter
 
     from tinker_cookbook.checkpoint_utils import get_last_checkpoint
 
@@ -311,6 +324,7 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
     assert rig.client.caps == {12, 6}
     assert all(p == {"kind": "inflight", "record_stability_info": True} for p in rig.client.publishes)
     for data in rig.client.batches:
+        assert len(data) == 8  # Two usable groups of four, including the last optimizer update.
         for datum in data:
             assert any(isinstance(chunk, tinker.types.ImageChunk) for chunk in datum.model_input.chunks)
             spans = [s for s in datum.loss_fn_input_spans if isinstance(s, tinker.SampledProvenanceSpan)]
@@ -327,6 +341,115 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
     rig.service.create_training_client_from_state_with_optimizer.assert_awaited_once()
     assert rig.service.create_training_client_from_state_with_optimizer.await_args.args[0] == last.state_path
     assert rig.client.updates == 3 and not rig.trace.active
+    assert [len(batch) for batch in rig.client.batches] == [8, 8, 8]
+    # Two passes of the same finite curriculum. Task 0 is filtered both times.
+    assert Counter(task for batch in rig.client.batches for task in trained_tasks(batch)) == {1: 8, 2: 8, 3: 8}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_constant", [True, False], ids=["no-usable-groups", "one-group-left-over"])
+async def test_filter_exhaustion_checkpoints_only_completed_updates(cookbook_rig, all_constant):
+    import asyncio
+    from collections import Counter
+
+    from tinker_cookbook.checkpoint_utils import get_last_checkpoint
+
+    from pear.backends.tinker.main import train
+
+    rig = cookbook_rig
+    rig.config.trainer.total_epochs = 1
+    rig.config.trainer.total_training_steps = 3
+    if all_constant:
+        rig.trace.constant_tasks = {0, 1, 2, 3}
+    with pytest.raises(RuntimeError, match="exhausted"):
+        await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+
+    # Four candidates offer either zero or three usable groups. Each update requires two groups.
+    expected_updates = 0 if all_constant else 1
+    assert rig.client.updates == expected_updates
+    assert [len(batch) for batch in rig.client.batches] == [8] * expected_updates
+    checkpoint = get_last_checkpoint(rig.config.trainer.default_local_dir)
+    assert (checkpoint.name, checkpoint.batch) == ("exhausted", expected_updates)
+    assert ("final", None) not in rig.client.saves
+    opened = rig.trace.opened.copy()
+    samples, saves = rig.client.samples, rig.client.saves.copy()
+    with pytest.raises(RuntimeError, match="exhausted"):
+        await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+    assert rig.service.create_training_client_from_state_with_optimizer.await_args.args[0] == checkpoint.state_path
+    assert rig.client.updates == expected_updates
+    assert rig.trace.opened == opened and rig.client.samples == samples and rig.client.saves == saves
+    assert get_last_checkpoint(rig.config.trainer.default_local_dir) == checkpoint
+
+    rig.config.trainer.total_epochs = 2
+    fresh_epoch = Counter({task: 4 for task in (0, 1, 2, 3)})
+    if all_constant:
+        with pytest.raises(RuntimeError, match="exhausted"):
+            await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+        assert rig.trace.opened - opened == fresh_epoch
+        assert get_last_checkpoint(rig.config.trainer.default_local_dir).batch == rig.client.updates == 0
+    else:
+        # The first epoch left one usable group. The second adds three, enough for two full updates.
+        remainder = {1, 2, 3} - set(trained_tasks(rig.client.batches[0]))
+        assert len(remainder) == 1
+        pending = Counter({remainder.pop(): 4})
+        await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+        assert rig.trace.opened - opened == fresh_epoch + pending
+        assert [len(batch) for batch in rig.client.batches] == [8, 8, 8]
+        assert Counter(task for batch in rig.client.batches for task in trained_tasks(batch)) == {1: 8, 2: 8, 3: 8}
+        recovered = get_last_checkpoint(rig.config.trainer.default_local_dir)
+        assert recovered.name == "final" and recovered.batch == rig.client.updates == 3
+
+
+@pytest.mark.asyncio
+async def test_periodic_checkpoint_replays_an_earlier_inflight_candidate(cookbook_rig, monkeypatch):
+    import asyncio
+
+    from tinker_cookbook.checkpoint_utils import get_last_checkpoint
+
+    from pear.backends.tinker import runtime
+    from pear.backends.tinker.main import train
+
+    rig = cookbook_rig
+    rig.config.data.train_batch_size = 1
+    rig.config.trainer.total_training_steps = 1
+    rig.config.trainer.total_epochs = 1
+    in_flight, release = asyncio.Event(), asyncio.Event()
+    step = runtime.EnvironmentSession.step
+
+    async def delayed_step(self, episode, action):
+        task = episode.env_args["task"]
+        if task == 2:
+            in_flight.set()
+            await release.wait()
+        elif task == 1:
+            await in_flight.wait()
+        return await step(self, episode, action)
+
+    monkeypatch.setattr(runtime.EnvironmentSession, "step", delayed_step)
+    # Candidate order is 0 (filtered), 2 (still running), 1 (trains), 3 (untrained).
+    save_state = rig.client.save_state
+
+    def interrupt_final_save(name, ttl_seconds=None):
+        if name == "final":
+            raise RuntimeError("interrupted after periodic checkpoint")
+        return save_state(name, ttl_seconds)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.client, "save_state", interrupt_final_save)
+        with pytest.raises(RuntimeError, match="interrupted after periodic checkpoint"):
+            await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+    assert [trained_tasks(batch) for batch in rig.client.batches] == [[1] * 4]
+    assert rig.trace.opened[0] and rig.trace.opened[2] and not rig.trace.active
+    checkpoint = get_last_checkpoint(rig.config.trainer.default_local_dir)
+    assert (checkpoint.name, checkpoint.batch) == ("000001", 1)
+    opened = rig.trace.opened.copy()
+    release.set()
+    rig.config.trainer.total_training_steps = 3
+    await asyncio.wait_for(train(rig.config, rig.tool_configs), timeout=15)
+    assert rig.service.create_training_client_from_state_with_optimizer.await_args.args[0] == checkpoint.state_path
+    assert rig.trace.opened - opened == {2: 4, 3: 4}
+    assert sorted(trained_tasks(batch) for batch in rig.client.batches) == [[1] * 4, [2] * 4, [3] * 4]
+    assert get_last_checkpoint(rig.config.trainer.default_local_dir).batch == rig.client.updates == 3
 
 
 @pytest.mark.asyncio

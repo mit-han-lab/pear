@@ -71,6 +71,7 @@ async def train(config, tool_configs):
             async_config=cookbook.AsyncConfig(
                 groups_per_batch=config.data.train_batch_size,
                 sampling_steps_ahead=config.tinker.sampling_steps_ahead,
+                require_full_batches=True,
             ),
             wandb_project=config.trainer.project_name if "wandb" in config.trainer.logger else None,
             wandb_name=config.trainer.experiment_name,
