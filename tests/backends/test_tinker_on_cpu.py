@@ -6,6 +6,42 @@ tinker = pytest.importorskip("tinker")
 pytest.importorskip("tinker_cookbook")
 
 
+@pytest.mark.parametrize(
+    "override,message",
+    [
+        ("actor_rollout_ref.rollout.n=1", "at least two rollouts"),
+        ("trainer.val_only=true", "does not support trainer.val_only"),
+    ],
+)
+def test_invalid_training_requests_fail_before_startup(tmp_path, monkeypatch, override, message):
+    import sys
+    from unittest.mock import Mock
+
+    from pear.backends.tinker import main as backend
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tinker",
+            f"run_dir={tmp_path / 'run'}",
+            "tinker.model_revision=unused",
+            "tinker.renderer=unused",
+            "actor_rollout_ref.rollout.max_model_len=8192",
+            "actor_rollout_ref.rollout.n=8",
+            "data.max_prompt_length=4096",
+            "data.max_response_length=4096",
+            "data.train_batch_size=1",
+            override,
+        ],
+    )
+    runtime = Mock(side_effect=AssertionError("Simulator startup must not be reached"))
+    monkeypatch.setattr(backend, "SimulatorRuntime", runtime)
+    with pytest.raises(ValueError, match=message):
+        backend.main()
+    runtime.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", [1, 2, 3])
 async def test_training_stages_share_the_curriculum_without_model_gpu_settings(tmp_path, monkeypatch, stage):

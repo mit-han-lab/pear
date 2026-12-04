@@ -37,10 +37,14 @@ def load_config(overrides: list[str]):
     rollout = config.actor_rollout_ref.rollout
     if rollout.max_model_len < config.data.max_prompt_length + config.data.max_response_length:
         raise ValueError("max_model_len must accommodate the prompt and response budgets")
-    if min(config.tinker.rank, config.tinker.max_sessions, rollout.n) < 1:
-        raise ValueError("Tinker rank, session capacity and group size must be positive")
+    if min(config.tinker.rank, config.tinker.max_sessions) < 1:
+        raise ValueError("Tinker rank and session capacity must be positive")
+    if rollout.n < 2:
+        raise ValueError("Tinker training requires at least two rollouts per group")
     if config.data.train_batch_size < 1:
         raise ValueError("train_batch_size must be positive")
+    if config.trainer.val_only:
+        raise ValueError("The Tinker training entry point does not support trainer.val_only=true")
     os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
     return config
 
