@@ -89,8 +89,9 @@ def test_every_pin_carries_the_hashes_of_its_files(environment):
     assert constraints.names_without_hash == PINS_WITHOUT_HASH.get(environment, set())
 
 
-def test_every_extra_of_pyproject_is_installed_at_the_pins_of_an_environment():
-    assert set(EXTRAS) == set(ENVIRONMENT_BY_EXTRA)
+def test_every_extra_has_an_installation_path():
+    # Tinker is installed directly from its extra; the other environments use scripts/install.sh.
+    assert set(EXTRAS) == set(ENVIRONMENT_BY_EXTRA) | {"tinker"}
 
 
 @pytest.mark.parametrize(("extra", "environment"), ENVIRONMENT_BY_EXTRA.items())

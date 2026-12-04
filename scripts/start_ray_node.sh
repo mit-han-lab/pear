@@ -7,6 +7,8 @@
 #   bash scripts/start_ray_node.sh rollout <head ip>:6379    # the vLLM replicas and LIBERO's simulators
 #   bash scripts/start_ray_node.sh robodojo <head ip>:6379   # a RoboDojo simulator machine
 #   bash scripts/start_ray_node.sh robolab <head ip>:6379    # a RoboLab simulator machine
+#   NUM_CPUS=2 bash scripts/start_ray_node.sh cpu           # a Tinker coordinator, or worker with a head address
+#   NUM_CPUS=8 bash scripts/start_ray_node.sh libero <head ip>:6379  # CPU-only LIBERO workers
 # Start it from a clean shell: a Conda base's compiler variables and library paths would reach the simulators. On a
 # shared network turn on Ray's token authentication, on every machine and for the recipe:
 #   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=<a file only you can read>
@@ -14,31 +16,34 @@ set -euo pipefail
 
 # resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-ROLE=${1:?trainer | rollout | robodojo | robolab}
+ROLE=${1:?cpu | libero | trainer | rollout | robodojo | robolab}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
 cd "$ROOT"
 
 # ---- user-adjustable ----
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
+TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker}
+# Override Ray's Python environment on simulator nodes when attaching to an existing cluster.
+RAY_ENV=${RAY_ENV:-}
 # the machine's own disk: not a shared file system, and not a /tmp held in memory
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
-PORT=${PORT:-6379}        # of the head
-NUM_CPUS=${NUM_CPUS:-120} # the CPU slots a trainer or rollout machine offers
+PORT=${PORT:-6379}     # of the head
+NUM_CPUS=${NUM_CPUS:-} # required allocation on CPU nodes; defaults to 120 on model nodes
 # a rollout machine's LIBERO servers, one CPU slot each: a run starts one per slot of its cluster; enough that the
 # machine's sessions seldom queue for a simulator, speculative decoding's shorter generation included
-LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-32}
+LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-}
 # shared memory next to the replicas' LMCache tiers and TransferQueue's storage units, so not Ray's default (up to
 # 30% of RAM)
-OBJECT_STORE_GB=${OBJECT_STORE_GB:-64}
+OBJECT_STORE_GB=${OBJECT_STORE_GB:-}
 # ---- end user-adjustable ----
 
 # owner-only (mode 700) when this script makes it; one that exists keeps its mode
 # shellcheck disable=SC2174  # the mode is for the directory named, not for the parents -p makes
 mkdir -p -m 700 "$LOCAL_DIR"
 export RAY_TMPDIR=${RAY_TMPDIR:-$LOCAL_DIR/ray}
-GPU_N=$(nvidia-smi -L | wc -l)
-RAY=$VERL_ENV/bin/ray
+GPU_N=0
+RAY=${RAY_ENV:-$VERL_ENV}/bin/ray
 # Ray's processes import from it: the sitecustomize.py that presizes the descriptor table, which the raylet and
 # gcs_server inherit
 RAY_PYTHONPATH=$ROOT/pear/utils/sitecustomize
@@ -54,6 +59,9 @@ configure_gpu_machine() {
   local first_ephemeral_port
   # shellcheck source=gpu_process_variables.sh
   source "$ROOT/scripts/gpu_process_variables.sh" "$VERL_ENV"
+  NUM_CPUS=${NUM_CPUS:-120}
+  OBJECT_STORE_GB=${OBJECT_STORE_GB:-64}
+  LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-32}
   # the role, by which verl places the trainer's and the replicas' pools
   RESOURCES="{\"$ROLE\": $GPU_N}"
   if [ "$ROLE" = rollout ]; then
@@ -74,7 +82,7 @@ configure_gpu_machine() {
 configure_robodojo_machine() {
   : "${HEAD_ADDRESS:?the address of the head}"
   SIM_RUNTIME_DIR=$(readlink -f "${SIM_RUNTIME_DIR:-$WORK_DIR/robodojo_runtime}")
-  RAY=$(readlink -f "$WORK_DIR/envs/robodojo/bin")/ray
+  RAY=$(readlink -f "${RAY_ENV:-$WORK_DIR/envs/robodojo}/bin")/ray
   ROBODOJO_ROOT=$(readlink -f "${ROBODOJO_ROOT:-$SIM_RUNTIME_DIR/RoboDojo}")
   export ROBODOJO_ROOT
   export ROBODOJO_KIT_EXTS_DIR=$SIM_RUNTIME_DIR/kit_exts
@@ -140,6 +148,24 @@ offer_simulator_resources() {
   OBJECT_STORE_GB=$SIM_OBJECT_STORE_GB
 }
 
+configure_cpu_machine() {
+  RAY=${RAY_ENV:-$TINKER_ENV}/bin/ray
+  : "${NUM_CPUS:?set NUM_CPUS to the CPU slots allocated to this Ray node}"
+  OBJECT_STORE_GB=${OBJECT_STORE_GB:-2}
+  if [ "$ROLE" = libero ]; then
+    LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-$NUM_CPUS}
+  else
+    LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-0}
+  fi
+  if ! [[ $NUM_CPUS =~ ^[0-9]+$ && $LIBERO_SERVERS_PER_NODE =~ ^[0-9]+$ ]] ||
+    [ "$LIBERO_SERVERS_PER_NODE" -gt "$NUM_CPUS" ]; then
+    echo "LIBERO_SERVERS_PER_NODE must fit the offered CPU slots" >&2
+    exit 1
+  fi
+  RESOURCES="{\"libero\": $LIBERO_SERVERS_PER_NODE}"
+  RAY_PYTHONPATH=$RAY_PYTHONPATH:$ROOT
+}
+
 # A limit on a machine's threads may apply: without these, numpy's OpenBLAS alone starts one thread per core in each
 # of the machine's processes. The Apps set their own values.
 configure_simulator_processes() {
@@ -148,22 +174,31 @@ configure_simulator_processes() {
 }
 
 case "$ROLE" in
+  cpu | libero)
+    configure_cpu_machine
+    configure_simulator_processes
+    ;;
   trainer | rollout)
+    GPU_N=$(nvidia-smi -L | wc -l)
     configure_gpu_machine
     ;;
   robodojo)
+    GPU_N=$(nvidia-smi -L | wc -l)
     configure_robodojo_machine
     configure_simulator_processes
     ;;
   robolab)
+    GPU_N=$(nvidia-smi -L | wc -l)
     configure_robolab_machine
     configure_simulator_processes
     ;;
   *)
-    echo "unknown role $ROLE (trainer | rollout | robodojo | robolab)"
+    echo "unknown role $ROLE (cpu | libero | trainer | rollout | robodojo | robolab)"
     exit 1
     ;;
 esac
+
+export USER=${USER:-$(id -un)}
 
 # No dashboard and no Ray Client on the head: `ray start --head` waits at most 30 s for the raylet, which starts only
 # after the dashboard's subprocess modules import; from a cold page cache on a shared file system that takes longer.
