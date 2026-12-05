@@ -11,6 +11,9 @@ pytest.importorskip("tinker_cookbook")
     [
         ("actor_rollout_ref.rollout.n=1", "at least two rollouts"),
         ("trainer.val_only=true", "does not support trainer.val_only"),
+        ("actor_rollout_ref.actor.entropy_coeff=0.2", "requires actor.entropy_coeff=0"),
+        ("actor_rollout_ref.actor.use_kl_loss=true", "requires actor.use_kl_loss=false"),
+        ("actor_rollout_ref.actor.ppo_mini_batch_size=2", "ppo_mini_batch_size to equal data.train_batch_size"),
     ],
 )
 def test_invalid_training_requests_fail_before_startup(tmp_path, monkeypatch, override, message):
@@ -31,7 +34,7 @@ def test_invalid_training_requests_fail_before_startup(tmp_path, monkeypatch, ov
             "actor_rollout_ref.rollout.n=8",
             "data.max_prompt_length=4096",
             "data.max_response_length=4096",
-            "data.train_batch_size=1",
+            "data.train_batch_size=4",
             override,
         ],
     )

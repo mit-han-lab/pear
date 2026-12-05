@@ -34,8 +34,13 @@ class Conversation:
     def next_prompt(self, content: list[dict]) -> tinker.ModelInput:
         message = {"role": "user", "content": content}
         index = len(self.messages)
+        # Native Qwen appends the standalone user header (no leading newline) after <|endoftext|>.
+        after_endoftext = self.prompt.chunks[-1].tokens[-1] == getattr(self.renderer, "qwen_endoftext_id", None)
         rendered = self.renderer.render_message(
-            message, RenderContext(idx=index, is_last=True, prev_message=self.messages[-1], last_user_index=index)
+            message,
+            RenderContext(
+                idx=0 if after_endoftext else index, is_last=True, prev_message=self.messages[-1], last_user_index=index
+            ),
         )
         if rendered.stop_overlap is not None:
             raise ValueError("overlapping stop sequences are unsupported for incremental observations")

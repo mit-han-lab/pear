@@ -43,6 +43,13 @@ def load_config(overrides: list[str]):
         raise ValueError("Tinker training requires at least two rollouts per group")
     if config.data.train_batch_size < 1:
         raise ValueError("train_batch_size must be positive")
+    actor = config.actor_rollout_ref.actor
+    if actor.entropy_coeff != 0:
+        raise ValueError("Tinker training requires actor.entropy_coeff=0")
+    if actor.use_kl_loss:
+        raise ValueError("Tinker training requires actor.use_kl_loss=false")
+    if actor.get("ppo_mini_batch_size", config.data.train_batch_size) != config.data.train_batch_size:
+        raise ValueError("Tinker training requires actor.ppo_mini_batch_size to equal data.train_batch_size")
     if config.trainer.val_only:
         raise ValueError("The Tinker training entry point does not support trainer.val_only=true")
     os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))

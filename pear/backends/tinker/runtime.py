@@ -68,7 +68,17 @@ class LosslessRenderer:
     """Keep Cookbook rendering and token counts, but transport PEAR's original frames losslessly."""
 
     def __init__(self, renderer):
+        from tinker_cookbook.renderers.qwen3_8 import Qwen3_8Renderer
+
         self.renderer = renderer
+        self.qwen_endoftext_id = None
+        if isinstance(renderer, Qwen3_8Renderer):
+            # Qwen3.8's pinned generation_config stops on this token as well as <|im_end|>.
+            (self.qwen_endoftext_id,) = renderer.tokenizer.encode("<|endoftext|>", add_special_tokens=False)
+
+    def get_stop_sequences(self):
+        stops = self.renderer.get_stop_sequences()
+        return stops if self.qwen_endoftext_id is None else [*stops, self.qwen_endoftext_id]
 
     def __getattr__(self, name):
         return getattr(self.renderer, name)

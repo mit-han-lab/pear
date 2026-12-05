@@ -19,9 +19,10 @@ from pear.backends.tinker.runtime import make_renderer
 
 
 @pytest.fixture
-def assets(monkeypatch):
+def renderer(monkeypatch):
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
     tokenizer.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]})
+    tokenizer.add_tokens(["<|endoftext|>", "\n"])
     # The actual processor and Cookbook renderer; only the asset download is substituted.
     processor = Qwen2VLImageProcessor(
         patch_size=16, merge_size=2, size={"shortest_edge": 65536, "longest_edge": 16777216}
@@ -32,10 +33,6 @@ def assets(monkeypatch):
     ]
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", loads[0])
     monkeypatch.setattr(AutoImageProcessor, "from_pretrained", loads[1])
-    return loads
-
-
-def test_production_renderer_preserves_camera_pixels_order_and_token_positions(assets):
     config = SimpleNamespace(
         tinker=SimpleNamespace(
             base_model="Qwen/Qwen3.8-27B",
@@ -44,8 +41,25 @@ def test_production_renderer_preserves_camera_pixels_order_and_token_positions(a
         )
     )
     renderer = make_renderer(config)
-    for loader in assets:
+    for loader in loads:
         loader.assert_called_once_with(config.tinker.base_model, revision=config.tinker.model_revision)
+    return renderer
+
+
+@pytest.mark.parametrize("stop,separator", [("<|im_end|>", "\n"), ("<|endoftext|>", "")])
+def test_qwen_stop_tokens_and_next_observation_header(renderer, stop, separator):
+    encode = renderer.tokenizer.encode
+    assert renderer.get_stop_sequences() == [encode("<|im_end|>")[0], encode("<|endoftext|>")[0]]
+    content = [{"type": "text", "text": "State"}]
+    conversation = Conversation(renderer, "Observe.", content)
+    conversation.append_answer(encode(stop), stop)
+    prefix = conversation.prompt.chunks
+    prompt = conversation.next_prompt(content)
+    assert prompt.chunks[: len(prefix)] == prefix
+    assert prompt.chunks[len(prefix)].tokens == encode(separator + "<|im_start|>user\n")
+
+
+def test_production_renderer_preserves_camera_pixels_order_and_token_positions(renderer):
     rng = np.random.default_rng(7)
     frames = [Image.fromarray(rng.integers(0, 256, (*size, 3), dtype=np.uint8)) for size in [(64, 96), (320, 256)] * 2]
 
