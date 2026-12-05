@@ -15,7 +15,7 @@ dependencies = []
 # Tinker runs the model; this environment coordinates episodes and the existing simulator pools on CPUs.
 tinker = [
     "tinker==0.40.1",
-    "tinker-cookbook @ git+https://github.com/nataliakokoromyti/tinker-cookbook.git@e355fadf0f7fdc43bbc1f6cde6c49be3f99ac122",
+    "tinker-cookbook @ git+https://github.com/nataliakokoromyti/tinker-cookbook.git@93859c49cc2cf2bcc4411db87d2085db8970c8e4",
     "tml-renderers==0.5.0", "ray==2.58.0",
     "transformers==5.24.1", "tokenizers==0.23.3", "torch==2.15.0", "torchvision==0.29.2",
     "omegaconf==2.4.0", "numpy==2.5.5", "pillow==13.0.0",

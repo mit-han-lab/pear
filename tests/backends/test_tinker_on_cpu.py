@@ -113,6 +113,14 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
     assert recipe.model_name == metadata["MODEL_REPO"] + ":peft:262144"
     assert config.tinker.model_revision == metadata["MODEL_REVISION"]
     assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == checkpoint
+    assert recipe.normalize_advantages and recipe.loss_reduction == "token_mean"
+    assert recipe.adam_kwargs == {
+        "beta1": 0.9,
+        "beta2": 0.999,
+        "eps": 1e-8,
+        "weight_decay": 0.01,
+        "grad_clip_norm": 1.0,
+    }
     assert recipe.max_tokens == (160000 if stage == 1 else 256000)
     assert recipe.async_config.groups_per_batch == 128 and config.actor_rollout_ref.rollout.n == 8
     assert recipe.async_config.require_full_batches
@@ -367,8 +375,10 @@ async def test_cookbook_training_preserves_pear_rollouts_and_resumes(cookbook_ri
             assert len(spans) == 2 and sum(span.length for span in spans) == 6
             advantages = datum.loss_fn_inputs["advantages"].to_torch()
             assert advantages.count_nonzero() == 6
-            assert advantages.abs().max().item() == 0.5  # Cookbook's centered rewards.
-    assert all(p.beta2 == 0.95 and p.weight_decay == 0 and p.grad_clip_norm == 0 for p in rig.client.optimizers)
+            # Each group has rewards [0, 1, 0, 1], hence sample variance 1/3.
+            # The optimizer batch has 8 trajectories x 6 sampled tokens, excluding images/observations.
+            assert advantages.abs().max().item() == pytest.approx(0.5 / ((1 / 3) ** 0.5 + 1e-6) / 48)
+    assert all(p.beta2 == 0.999 and p.weight_decay == 0.01 and p.grad_clip_norm == 1 for p in rig.client.optimizers)
     assert ("000001", 604800) in rig.client.saves and ("final", None) in rig.client.saves
     last = get_last_checkpoint(rig.config.trainer.default_local_dir)
     assert last.batch == 2
@@ -545,3 +555,23 @@ async def test_only_the_final_answer_action_within_budget_reaches_the_simulator(
             env.session.step.assert_not_awaited()
     finally:
         await env.close()
+
+
+@pytest.mark.asyncio
+async def test_optimizer_and_advantage_overrides_reach_tinker(cookbook_rig):
+    from pear.backends.tinker.main import train
+
+    rig = cookbook_rig
+    rig.config.actor_rollout_ref.actor.optim.update(
+        {"lr": 2e-6, "betas": [0.8, 0.99], "eps": 1e-7, "weight_decay": 0.2, "clip_grad": 0.3}
+    )
+    rig.config.actor_rollout_ref.actor.loss_agg_mode = "token-sum"
+    rig.config.algorithm.norm_adv_by_std_in_grpo = False
+    await train(rig.config, rig.tool_configs)
+    assert rig.client.optimizers
+    for params in rig.client.optimizers:
+        assert (params.learning_rate, params.beta1, params.beta2, params.eps) == (2e-6, 0.8, 0.99, 1e-7)
+        assert (params.weight_decay, params.grad_clip_norm) == (0.2, 0.3)
+    for batch in rig.client.batches:
+        for datum in batch:
+            assert datum.loss_fn_inputs["advantages"].to_torch().abs().max().item() == 0.5

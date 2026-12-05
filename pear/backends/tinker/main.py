@@ -50,6 +50,9 @@ def load_config(overrides: list[str]):
 
 
 async def train(config, tool_configs):
+    actor = config.actor_rollout_ref.actor
+    optim = actor.optim
+    betas = optim.get("betas", [0.9, 0.999])
     await cookbook.main(
         cookbook.Config(
             dataset_builder=PearDatasetBuilder(
@@ -60,7 +63,16 @@ async def train(config, tool_configs):
             renderer_name=config.tinker.renderer,
             recipe_name="pear",
             log_path=config.trainer.default_local_dir,
-            learning_rate=config.actor_rollout_ref.actor.optim.lr,
+            learning_rate=optim.lr,
+            adam_kwargs={
+                "beta1": betas[0],
+                "beta2": betas[1],
+                "eps": optim.get("eps", 1e-8),
+                "weight_decay": optim.get("weight_decay", 0.01),
+                "grad_clip_norm": optim.get("clip_grad", 1.0),
+            },
+            normalize_advantages=config.algorithm.get("norm_adv_by_std_in_grpo", True),
+            loss_reduction={"token-mean": "token_mean", "token-sum": "sum"}[actor.get("loss_agg_mode", "token-mean")],
             lora_rank=config.tinker.rank,
             load_checkpoint_path=config.tinker.get("load_checkpoint_path"),
             max_tokens=config.data.max_response_length,
