@@ -2,9 +2,10 @@
 # Stage 1 of Inkling 2 Small's training on Tinker, from the base model: GRPO on LIBERO's goal, spatial and object
 # suites (libero_gso_all, 1500 episodes) with Tinker's stable_reinforce, BATCH groups x N per update, fully
 # asynchronous: sampling never waits for an update. Tinker serves and trains the model; this driver runs the rollout
-# and the simulators on a Ray cluster of CPU machines started with scripts/start_ray_node.sh cpu. Run it on the Ray
-# head, with the service's credentials (tinker auth login, or TINKER_API_KEY). Extra arguments are Hydra overrides; an
-# existing RUN resumes from RUN/ckpt, on the EPISODES it is given:
+# and the simulators on a Ray cluster of CPU machines started with scripts/start_ray_node.sh cpu, the progress panel
+# beside it (RUN/progress.log). Run it on the Ray head, with the service's credentials (tinker auth login, or
+# TINKER_API_KEY). Extra arguments are Hydra overrides; an existing RUN resumes from RUN/ckpt, on the EPISODES it is
+# given:
 #   WORK_DIR=<work dir> RUN=<run dir> bash examples/models/inkling_2_small_pear/train/run_stage1.sh
 set -euo pipefail
 
@@ -44,6 +45,9 @@ MAX_STALENESS=${MAX_STALENESS:-2}
 SAMPLING_CLIENTS=${SAMPLING_CLIENTS:-32}
 # a simulator process past this many GB resident is started anew between two calls (the LIBERO tool config reads it)
 export PEAR_SIM_MAX_PROCESS_RSS_GB=${PEAR_SIM_MAX_PROCESS_RSS_GB:-3.5}
+# where a step's metrics go besides RUN/metrics.jsonl: add tensorboard for RUN/tensorboard, wandb for Weights & Biases
+# (WANDB_API_KEY in the driver's environment)
+LOGGER=${LOGGER:-[console,file]}
 # ---- end user-adjustable ----
 
 # the model on Tinker: its arguments and its longest sequence
@@ -80,6 +84,7 @@ RUN_ARGS=(
   trainer.keep_early_until="$KEEP_EARLY_UNTIL"
   async_rollout.max_staleness="$MAX_STALENESS"
   rollout.sampling_clients="$SAMPLING_CLIENTS"
+  trainer.logger="$LOGGER"
   # Hydra's record of a launch (composed config, overrides) goes to the run, not to the working directory
   hydra.run.dir="$RUN/hydra/$START_TIME"
 )
@@ -101,7 +106,19 @@ RAY_ARGS=(
 mkdir -p "$RUN"
 export RAY_ADDRESS=${RAY_ADDRESS:-auto}
 export PEAR_LOG_DIR
+export WANDB_DIR=$RUN
 export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT${PYTHONPATH:+:$PYTHONPATH}
+# next to the driver, the progress panel's non-interactive mode: a line per refresh into RUN/progress.log, the numbers
+# in RUN/progress.json
+"$TINKER_ENV/bin/python" -m pear.monitor.progress_panel \
+  --target $((BATCH * N)) \
+  --group "$N" \
+  --run "$RUN" \
+  --json \
+  >> "$RUN/progress.log" 2>&1 &
+PROGRESS_PID=$!
+# it may have ended already
+trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
 # appended: a resumed run keeps one log; the log outlives a SIGTERM (a preemption) until the run's own quick end
 # closes it
 "$TINKER_ENV/bin/python" -m pear.tinker.main \

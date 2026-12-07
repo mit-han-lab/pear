@@ -206,7 +206,12 @@ class UpdateConfig:
     over the rest."""
 
     MAX_CONTEXT = 65536  # longer than any test's sequence
-    ALGORITHM = {"loss_agg_mode": "token-mean", "max_sample_age_s": None}
+    ALGORITHM = {
+        "loss_agg_mode": "token-mean",
+        "max_sample_age_s": None,
+        "adv_estimator": "grpo",
+        "length_penalty_coeff": None,
+    }
 
     @classmethod
     def of(cls, optim: dict, algorithm: dict | None = None, model: dict | None = None) -> DictConfig:
@@ -230,6 +235,7 @@ class ScriptedRollout:
         fails_on_cancel: bool = False,
         wind_down_s: float | Any = 0.0,
         on_return: Any = None,
+        caps: dict[str, int] | None = None,
     ) -> None:
         # an entry is an outcome or (outcome, seconds): a list of successes; an exception, raised (a class: a new one
         # each time); SELF_CANCEL, a group that cancels its own task. Past the script a group never ends
@@ -246,6 +252,12 @@ class ScriptedRollout:
         self.ended_indices: list[int] = []  # of the groups whose call returned or raised, cancelled ones included
         self.inflight_n = 0
         self.max_inflight_n = 0
+        self.caps = dict(caps or {})  # the groups of a family that may run at once, by env class
+        self.inflight_by_env: dict[str, int] = {}  # the groups of each env class under way or winding down
+        self.max_inflight_by_env: dict[str, int] = {}
+
+    def group_caps(self) -> dict[str, int]:
+        return dict(self.caps)
 
     async def group(
         self,
@@ -258,6 +270,10 @@ class ScriptedRollout:
     ) -> list[SampledTrajectory]:
         index = len(self.episodes)
         self.episodes.append((env_class, env_args, data_source, step))
+        self.inflight_by_env[env_class] = self.inflight_by_env.get(env_class, 0) + 1
+        self.max_inflight_by_env[env_class] = max(
+            self.max_inflight_by_env.get(env_class, 0), self.inflight_by_env[env_class]
+        )
         self.weights.append(sampling)
         if usage is not None:
             for _ in range(self.TRAJECTORY_N):
@@ -283,6 +299,7 @@ class ScriptedRollout:
             raise
         finally:
             self.ended_indices.append(index)
+            self.inflight_by_env[env_class] -= 1
 
         if isinstance(outcome, type):
             outcome = outcome("scripted")

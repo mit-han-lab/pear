@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -17,27 +18,83 @@ logger = get_logger(__name__, default_level="INFO")
 
 
 class GroupAdvantage:
-    """GRPO's advantage: each trajectory's reward against its group's mean, in its group's standard deviations."""
+    """A group's advantages by algorithm.adv_estimator: GRPO's, or GRPO's on rewards shaped by the length penalty."""
 
     EPSILON = 1e-6  # added to the standard deviation: a group of equal rewards has advantage 0
+    ESTIMATORS = ("grpo", "grpo_length_penalty")
+    SUCCESS_REWARD = 1.0  # the reward the length penalty shapes: a success's, exactly
+
+    def __init__(self, algorithm: DictConfig) -> None:
+        self.estimator = algorithm.adv_estimator
+        if self.estimator not in self.ESTIMATORS:
+            raise ValueError(f"algorithm.adv_estimator={self.estimator!r}: one of {self.ESTIMATORS}")
+        # the exponent of a success's generated tokens over its group's shortest success's
+        self.length_penalty_coeff: float | None = algorithm.length_penalty_coeff
+        if self.estimator == "grpo_length_penalty":
+            coeff = self.length_penalty_coeff
+            if coeff is None or isinstance(coeff, bool) or not (math.isfinite(coeff) and coeff >= 0):
+                raise ValueError(
+                    f"algorithm.length_penalty_coeff={coeff}: grpo_length_penalty needs it finite and 0 or more"
+                )
+
+    def advantages(self, group: list[SampledTrajectory]) -> list[float]:
+        """Returns the advantage of each trajectory of a group."""
+        rewards = [float(trajectory.episode.success) for trajectory in group]
+        if self.estimator == "grpo":
+            return self.of(rewards)
+
+        return self.length_penalized(
+            rewards, [self.generated_token_n(trajectory) for trajectory in group], self.length_penalty_coeff
+        )
+
+    def has_signal(self, group: list[SampledTrajectory]) -> bool:
+        """Whether a group has an advantage to train on: its trajectories differ in success, or under the length
+        penalty its successes' advantages differ by their lengths."""
+        if len({trajectory.episode.success for trajectory in group}) > 1:
+            return True
+        if self.estimator == "grpo" or len(group) == 1:
+            return False
+
+        return any(advantage != 0.0 for advantage in self.advantages(group))
 
     @classmethod
     def of(cls, rewards: list[float]) -> list[float]:
-        """Returns the advantage of each reward within its group."""
+        """Returns GRPO's advantage of each reward within its group."""
         scores = torch.tensor(rewards, dtype=torch.float32)
         # a group of one has nothing to compare with: its reward stands
         mean, std = (scores.mean(), scores.std()) if len(rewards) > 1 else (torch.tensor(0.0), torch.tensor(1.0))
 
         return ((scores - mean) / (std + cls.EPSILON)).tolist()
 
+    @classmethod
+    def length_penalized(cls, rewards: list[float], lengths: list[int], coeff: float) -> list[float]:
+        """Returns the advantages of a group's rewards whose successes are shaped into max(1, L / L_min) ** -coeff."""
+        scores = torch.tensor(rewards, dtype=torch.float32)
+        successes = scores == cls.SUCCESS_REWARD
+        shaped = scores
+        if successes.any():
+            token_ns = torch.tensor(lengths, dtype=torch.float32)
+            shortest = token_ns[successes].min()
+            shaped = torch.where(successes, (token_ns / shortest).clamp(min=1.0) ** -coeff, scores)
+        if len(rewards) == 1:  # a group of one keeps its shaped reward
+            return shaped.tolist()
+
+        # a group of successes differs by length alone: only centred, else a small difference in length would weigh
+        # as much as a success against a failure
+        centred = shaped - shaped.mean()
+        if not bool(successes.all()):
+            centred = centred / (shaped.std() + cls.EPSILON)
+
+        return centred.tolist()
+
     @staticmethod
-    def has_signal(group: list[SampledTrajectory]) -> bool:
-        """Whether a group's trajectories differ in success: one whose do not has no advantage to train on."""
-        return len({trajectory.episode.success for trajectory in group}) > 1
+    def generated_token_n(trajectory: SampledTrajectory) -> int:
+        """The tokens a trajectory's turns sampled: its answers, without the user turns between them."""
+        return sum(len(transition.ac.tokens) for transition in trajectory.trajectory.transitions)
 
 
 class ReinforceUpdate:
-    """One update of the policy on a step's groups: Tinker's stable_reinforce on GRPO's advantages."""
+    """One update of the policy on a step's groups: Tinker's stable_reinforce on its groups' advantages."""
 
     # Tinker's: each datum names, span by span, the sampled sequences its tokens are (their records on the service,
     # which the sampler kept with record_stability_info), so the sampling and the training must share a session
@@ -60,6 +117,7 @@ class ReinforceUpdate:
         # a request naming a sampled sequence whose record expired ends the session: no group older than this goes
         # into one; None: no limit
         self.max_age_s: float | None = config.algorithm.max_sample_age_s
+        self.advantage = GroupAdvantage(config.algorithm)
 
     async def apply(
         self,
@@ -73,7 +131,7 @@ class ReinforceUpdate:
         build_start = time.monotonic()  # the data are built synchronously: the driver's event loop waits meanwhile
         sequences = []
         for group in groups:
-            advantages = GroupAdvantage.of([float(trajectory.episode.success) for trajectory in group])
+            advantages = self.advantage.advantages(group)
             for trajectory, advantage in zip(group, advantages, strict=True):
                 sequences.append(self._sequence(trajectory, advantage))
         masks = [sequence.loss_fn_inputs["mask"].to_torch() for sequence in sequences]

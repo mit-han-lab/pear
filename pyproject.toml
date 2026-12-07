@@ -75,10 +75,10 @@ server = [
 claude_code = ["claude-agent-sdk", "aiohttp", "hydra-core", "prometheus-client", "pillow", "pytest"]
 # a run on Tinker (pear/tinker), on the CPU machines of its simulators: the Tinker SDK, its cookbook and the models'
 # renderers for the driver, the training environment's Ray for the machines' cluster, torch, which the renderers and
-# the simulator families' env classes import, the run's config and the tests
+# the simulator families' env classes import, the run's config, the metrics loggers' backends and the tests
 tinker = [
     "tinker", "tinker-cookbook", "tml-renderers", "ray", "torch", "numpy", "pillow", "hydra-core", "omegaconf",
-    "pytest",
+    "tensorboard", "wandb", "pytest",
 ]
 
 # the robot station's command, in the station's environment

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -26,6 +27,10 @@ class EmbodiedEvaluation(TinkerRun):
 
     DUMP_DIR_NAME = "val_dumps"  # under the run directory
 
+    def __init__(self, config: DictConfig) -> None:
+        super().__init__(config)
+        self._family_slots: dict[str, asyncio.Semaphore] = {}  # by capped env class, the room of its groups
+
     async def play(self, service_client: tinker.ServiceClient, rollout: Rollout) -> None:
         model, step = self.config.model, self.config.trainer.eval_step
         output_dir = Path(self.config.run_dir) / self.DUMP_DIR_NAME
@@ -50,14 +55,11 @@ class EmbodiedEvaluation(TinkerRun):
             for env_args in episode_file.episodes()
         ]
 
+        # a capped family's groups run at most so many at once, the others' unhindered
+        self._family_slots = {env_class: asyncio.Semaphore(n) for env_class, n in rollout.group_caps().items()}
         records = []
         # a group at a time, as they finish: an evaluation that is ended early keeps the episodes it finished
-        groups = [
-            asyncio.ensure_future(
-                rollout.group(sampler, episode.env_class, episode.env_args, episode.data_source, step)
-            )
-            for episode in episodes
-        ]
+        groups = [asyncio.ensure_future(self._group(rollout, sampler, episode, step)) for episode in episodes]
         try:
             with records_path.open("w") as records_file:
                 for finished_group in asyncio.as_completed(groups):
@@ -101,6 +103,17 @@ class EmbodiedEvaluation(TinkerRun):
             "response_tokens_mean": sum(record["response_tokens"] for record in records) / len(records),
             "sampled_turns_mean": sum(record["sampled_turns"] for record in records) / len(records),
         }
+
+    async def _group(
+        self,
+        rollout: Rollout,
+        sampler: tinker.SamplingClient | SamplingWorkers,
+        episode: ScheduledEpisode,
+        step: int,
+    ) -> list[SampledTrajectory]:
+        """Returns the group of one episode, run once its family has room."""
+        async with self._family_slots.get(episode.env_class, contextlib.nullcontext()):
+            return await rollout.group(sampler, episode.env_class, episode.env_args, episode.data_source, step)
 
     async def _cancel(self, groups: list[asyncio.Future]) -> None:
         """Cancels the groups still under way and waits at most TERMINATE_CLOSE_S for them to wind down."""

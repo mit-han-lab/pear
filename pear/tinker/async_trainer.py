@@ -10,6 +10,7 @@ from typing import Any
 import tinker
 from omegaconf import DictConfig
 
+from pear.monitor.driver_log import DriverLog
 from pear.tinker.exceptions import GroupFailures
 from pear.tinker.rollout import (
     Rollout,
@@ -47,6 +48,7 @@ class SinceUpdate:
     restarted_n: int = 0  # under way past the staleness limit: started over
     dropped_n: int = 0  # finished, past it when the update would take them
     expired_n: int = 0  # with signal, too old to train on when the update would take them (max_age_s)
+    cap_skipped_n: int = 0  # the schedule's episodes skipped: their family had no room and enough deferred
     # the tokens they were billed: a group's usage counts each sampling request once its answer is back, so a
     # restarted group's is what it had been billed when it was cancelled, its requests in flight then not counted
     restarted_usage: TokenUsage = field(default_factory=TokenUsage)
@@ -58,6 +60,8 @@ class GroupBuffer:
     """The async trainer's replay buffer: ``slot_n`` groups sample at all times, an ended group's slot refilled."""
 
     CLOSE_TIMEOUT_S = 300.0  # for the groups cancelled at the end to wind down (their episodes closing)
+    # the new episodes a refill looks at for one whose family has room: past them the slot waits for room
+    MAX_REFILL_SCAN = 16
 
     def __init__(
         self,
@@ -68,10 +72,12 @@ class GroupBuffer:
         max_staleness: int | None,
         max_waiting: int | None,
         max_age_s: float | None,
+        group_caps: dict[str, int],
     ) -> None:
         self.rollout = rollout
         self.schedule = schedule
         self.algorithm = algorithm
+        self.advantage = GroupAdvantage(algorithm)
         self.slot_n = slot_n
         # counted from a group's issue version, as PEAR's max_off_policy_threshold: a group under way past it starts
         # over on the newest weights, a finished one is dropped
@@ -85,10 +91,17 @@ class GroupBuffer:
         self.run_end: BaseException | None = None
         self._arrival = asyncio.Event()
         self.weights: SamplingWeights | None = None
+        # by env class, the groups of a family under way and winding down at once at most: its session cap over
+        # rollout.n; a family it does not name has no cap
+        self.group_caps = group_caps
         self.tasks: dict[asyncio.Task, _Slot] = {}  # the groups under way
-        self.retiring_tasks: set[asyncio.Task] = set()  # cancelled, still winding down (their sessions closing)
+        # cancelled, still winding down (their sessions closing), each with its episode's env class
+        self.retiring_tasks: dict[asyncio.Task, str] = {}
         self.reissue_episodes: deque[ScheduledEpisode] = deque()  # a resumed run's, started before the schedule's next
+        # the episodes whose family had no room under its cap, started first once it has
+        self.deferred_episodes: deque[ScheduledEpisode] = deque()
         self.paused_n = 0  # freed slots left empty: the groups waiting and under way are max_waiting
+        self.capped_n = 0  # freed slots left empty: no episode looked at had room under its family's cap
         self.is_closing = False
         self.window = SinceUpdate()
         self.failures_in_a_row = 0
@@ -108,7 +121,9 @@ class GroupBuffer:
                 self._retire(task)
                 self.window.restarted_n += 1
                 self.window.restarted_usage.add(slot.usage)
-                self._start(slot.episode)
+                # started over first, once its family has room: its retired group counts until it has wound down
+                self.deferred_episodes.appendleft(slot.episode)
+                self.fill()
 
     def start(self) -> None:
         """Starts a group in every slot, as far as max_waiting allows."""
@@ -120,12 +135,16 @@ class GroupBuffer:
         self.reissue_episodes.extend(episodes)
 
     def fill(self) -> None:
-        """Starts a group in a freed slot: an episode to reissue first, else the schedule's next."""
+        """Starts a group in a freed slot: a deferred episode first, then one to reissue, then the schedule's next, its
+        family within its cap."""
         if self.is_closing:
             return
 
-        [episode] = [self.reissue_episodes.popleft()] if self.reissue_episodes else self.schedule.take(1)
-        self._start(episode)
+        episode = self._next_episode()
+        if episode is None:
+            self.capped_n += 1
+        else:
+            self._start(episode)
 
     async def take(self, step: int) -> tuple[int, list[SampledTrajectory]]:
         """Waits for the next group with signal that can train at ``step``, with the version it was issued on."""
@@ -175,7 +194,12 @@ class GroupBuffer:
     def pending_episodes(self) -> list[ScheduledEpisode]:
         """The episodes of the groups under way and waiting: what a resumed run reissues."""
         waiting_episodes = [episode for _, episode, _ in self.waiting_groups]
-        return [slot.episode for slot in self.tasks.values()] + waiting_episodes + list(self.reissue_episodes)
+        return [
+            *(slot.episode for slot in self.tasks.values()),
+            *waiting_episodes,
+            *self.deferred_episodes,
+            *self.reissue_episodes,
+        ]
 
     async def close(self, timeout_s: float | None = None) -> None:
         """Starts no group from now on and waits at most ``timeout_s`` for the groups in flight to wind down."""
@@ -230,11 +254,12 @@ class GroupBuffer:
         self._end()
         self.failures_in_a_row = 0
         self.window.judged_groups.append([trajectory.record() for trajectory in group])
-        if not self.algorithm.filter_groups or GroupAdvantage.has_signal(group):
+        if not self.algorithm.filter_groups or self.advantage.has_signal(group):
             self.window.kept_uids.add(group[0].uid)
             self.waiting_groups.append((slot.version, slot.episode, group))
             self._arrival.set()
         self._refill()  # the slot's next group, kept or not: sampling never waits for an update
+        self._refill_capped()
 
     def _retired(self) -> bool:
         """Whether the running group was retired: whatever it ends with, it files nothing and frees no slot."""
@@ -263,6 +288,7 @@ class GroupBuffer:
             self._end_run(RuntimeError(f"{self.failures_in_a_row} groups in a row failed: {failure!r}"))
             return
         self._refill()
+        self._refill_capped()
 
     def _end_run(self, failure: BaseException) -> None:
         """Ends the run with ``failure``, the first one, ahead of every group that waits."""
@@ -288,12 +314,58 @@ class GroupBuffer:
             self.paused_n -= 1
             self.fill()
 
+    def _refill_capped(self) -> None:
+        """Refills the slots left empty for the caps, as far as the caps and max_waiting allow."""
+        if self.is_closing:
+            return
+        capped_n, self.capped_n = self.capped_n, 0
+        for _ in range(capped_n):
+            self._refill()
+
+    def _next_episode(self) -> ScheduledEpisode | None:
+        """The next episode whose family has room: a deferred one first, else a new one; None when none has."""
+        # every deferred episode, then at most MAX_REFILL_SCAN new ones: an all-capped schedule is never looped over
+        for episode in self.deferred_episodes:
+            if self._has_room(episode.env_class):
+                self.deferred_episodes.remove(episode)
+                return episode
+
+        for _ in range(self.MAX_REFILL_SCAN):
+            is_reissued = bool(self.reissue_episodes)
+            [episode] = [self.reissue_episodes.popleft()] if is_reissued else self.schedule.take(1)
+            env_class = episode.env_class
+            if self._has_room(env_class):
+                return episode
+            # a family's deferred episodes refill all of its room at once: past that many, a schedule's episode is
+            # skipped (drawn again in a later pass), a reissued one never
+            deferred_n = sum(deferred_episode.env_class == env_class for deferred_episode in self.deferred_episodes)
+            if is_reissued or deferred_n < self.group_caps[env_class]:
+                self.deferred_episodes.append(episode)
+            else:
+                self.window.cap_skipped_n += 1
+
+        return None
+
+    def _has_room(self, env_class: str) -> bool:
+        """Whether a group of the env class may start: its family's groups under way and winding down are under its
+        cap."""
+        cap = self.group_caps.get(env_class)
+        if cap is None:
+            return True
+        active_n = sum(slot.episode.env_class == env_class for slot in self.tasks.values())
+        return active_n + sum(family == env_class for family in self.retiring_tasks.values()) < cap
+
     def _retire(self, task: asyncio.Task) -> None:
         """Cancels a group under way, which winds down among the retiring, its slot no longer its own."""
-        self.tasks.pop(task)
-        self.retiring_tasks.add(task)
-        task.add_done_callback(self.retiring_tasks.discard)
+        slot = self.tasks.pop(task)
+        self.retiring_tasks[task] = slot.episode.env_class
+        task.add_done_callback(self._wound_down)
         task.cancel()
+
+    def _wound_down(self, task: asyncio.Task) -> None:
+        """A retired group has wound down: its family's room is free again."""
+        self.retiring_tasks.pop(task, None)
+        self._refill_capped()
 
     def _drop(self, group: list[SampledTrajectory]) -> None:
         """Counts a finished group dropped for staleness, and the tokens it was billed."""
@@ -307,6 +379,8 @@ class AsyncTrainer(Trainer):
     """PEAR's fully async RL on Tinker: sampling never stops, and each update trains the first groups with signal."""
 
     DEFAULT_WAITING_BATCHES = 2  # async_rollout.max_waiting_groups when null: this many updates' groups
+
+    POLL_LOG_INTERVAL_S = 60.0  # between two logs of the buffer's groups while the trainer waits (the progress panel)
 
     def __init__(self, config: DictConfig) -> None:
         super().__init__(config)
@@ -328,6 +402,7 @@ class AsyncTrainer(Trainer):
         self.pending_episodes: list[ScheduledEpisode] = []  # a resumed run's, to reissue first
         self.resume_metrics: dict[str, Any] = {}  # a resumed run's, of its first step
         self._buffer: GroupBuffer | None = None
+        self._last_poll_time = float("-inf")  # monotonic: of the last log of the buffer's groups
 
     async def play(self, service_client: tinker.ServiceClient, rollout: Rollout) -> None:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -341,6 +416,7 @@ class AsyncTrainer(Trainer):
             self.max_staleness,
             self.max_waiting,
             self.max_sample_age_s,
+            rollout.group_caps(),
         )
         self._buffer = buffer
         buffer.reissue(self.pending_episodes)
@@ -354,6 +430,8 @@ class AsyncTrainer(Trainer):
                 start_time = time.monotonic()
                 # an update must come within max_update_interval_s of the last one (or of the run's start)
                 deadline = self._deadline(last_update_time)
+                # the progress panel's phases, at WARNING as EPISODE_END: a quieter PEAR_LOGGING_LEVEL keeps them
+                logger.warning(DriverLog.PHASE_FORMAT, DriverLog.GEN_PHASE)  # the trainer waits for its batch
                 batch = await self._fill(buffer, [], deadline, buffer.window)
                 collected_time = time.monotonic()
                 window = buffer.since_update()
@@ -363,6 +441,7 @@ class AsyncTrainer(Trainer):
 
                 # the slots keep sampling, on the last weights, while the update runs
                 while True:
+                    logger.warning(DriverLog.PHASE_FORMAT, DriverLog.UPDATE_PHASE)
                     try:
                         update_metrics = await self._within(
                             update.apply(training_client, groups, [self.step - version for version, _ in batch]),
@@ -376,6 +455,7 @@ class AsyncTrainer(Trainer):
                     # out of the except, the update's data are gone before their replacements are awaited
                     groups = []
                     batch = buffer.drop_expired(batch, window)
+                    logger.warning(DriverLog.PHASE_FORMAT, DriverLog.GEN_PHASE)
                     batch = await self._fill(buffer, batch, deadline, window)
                     groups = [group for _, group in batch]
                     collected_time = time.monotonic()
@@ -398,6 +478,7 @@ class AsyncTrainer(Trainer):
                 )
                 buffer.publish(sampler, self.step)
                 update_end_time = time.monotonic()
+                logger.warning(DriverLog.PHASE_FORMAT, DriverLog.SAVE_PHASE)
                 await self._within(self._save(training_client), deadline, lambda: "the checkpoint was not saved")
 
                 metrics.update(
@@ -405,9 +486,12 @@ class AsyncTrainer(Trainer):
                         "async/groups_in_flight": len(buffer.tasks),
                         "async/groups_waiting": len(buffer.waiting_groups),
                         "async/slots_paused": buffer.paused_n,
-                        "time/wait_s": collected_time - start_time,
+                        "async/slots_capped": buffer.capped_n,
+                        "async/groups_deferred": len(buffer.deferred_episodes),
+                        "async/cap_skipped": window.cap_skipped_n,
+                        DriverLog.WAIT_TIME_KEY: collected_time - start_time,
                         "time/update_s": update_end_time - collected_time,
-                        "time/step_s": time.monotonic() - start_time,
+                        DriverLog.STEP_TIME_KEY: time.monotonic() - start_time,
                     }
                 )
                 metrics.update(self._runtime_metrics())  # the step's, from its start
@@ -427,15 +511,33 @@ class AsyncTrainer(Trainer):
     ) -> list[tuple[int, list[SampledTrajectory]]]:
         """Takes groups until the batch is full within the age limit, or raises NoProgress past ``deadline``."""
         batch_size = self.config.data.train_batch_size
+        poll_task = asyncio.create_task(self._poll(buffer))
 
-        while len(batch) < batch_size:
-            for _ in range(batch_size - len(batch)):
-                # no name holds the group taken: one dropped as too old is not held while the next is awaited
-                batch.append(
-                    await self._within(buffer.take(self.step), deadline, lambda: self._collection_state(buffer))
-                )
-            batch = buffer.drop_expired(batch, window)  # none too old to train on, the dropped counted in window
+        try:
+            while len(batch) < batch_size:
+                for _ in range(batch_size - len(batch)):
+                    # no name holds the group taken: one dropped as too old is not held while the next is awaited
+                    batch.append(
+                        await self._within(buffer.take(self.step), deadline, lambda: self._collection_state(buffer))
+                    )
+                batch = buffer.drop_expired(batch, window)  # none too old to train on, the dropped counted in window
+        finally:
+            poll_task.cancel()
         return batch
+
+    async def _poll(self, buffer: GroupBuffer) -> None:
+        """Logs the buffer's groups at most once every POLL_LOG_INTERVAL_S, until cancelled."""
+        # pending: the slots left empty; running: the groups under way; finished: the groups with signal that wait
+        while True:
+            await asyncio.sleep(max(self._last_poll_time + self.POLL_LOG_INTERVAL_S - time.monotonic(), 0.0))
+            self._last_poll_time = time.monotonic()
+            # read by the progress panel, at WARNING as the phases
+            logger.warning(
+                DriverLog.POLL_FORMAT,
+                buffer.paused_n + buffer.capped_n,
+                len(buffer.tasks),
+                len(buffer.waiting_groups),
+            )
 
     def _collection_state(self, buffer: GroupBuffer) -> str:
         """How the groups since the last update fared, for a NoProgress."""

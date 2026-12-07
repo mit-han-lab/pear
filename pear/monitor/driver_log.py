@@ -12,7 +12,7 @@ from typing import ClassVar
 @dataclass
 class DriverLog:
     """What the driver log says: the sampler's last poll (prompt groups the next batch can draw on, groups in
-    flight) and the trainer's phase (trainer_base.marked_timer; ``gen`` = it waits for its batch) with its start;
+    flight) and the trainer's phase (its ``phase <name>`` lines; ``gen`` = it waits for its batch) with its start;
     while it trains, since when and how long the last finished step trained (the run's metrics files)."""
 
     available_group_n: int | None = None
@@ -22,22 +22,34 @@ class DriverLog:
     training_start: float | None = None  # the first phase after the last gen: the trainer took its batch
     expected_training_s: float | None = None
 
+    # what a driver writes for the panel and how it is read back: a poll of the sampler's groups, a trainer's phase
+    POLL_FORMAT: ClassVar[str] = "pending: %d, running: %d, finished: %d"
     POLL_PATTERN: ClassVar[re.Pattern] = re.compile(r"pending: (\d+), running: (\d+), finished: (\d+)")
+    PHASE_FORMAT: ClassVar[str] = "phase %s"
     PHASE_PATTERN: ClassVar[re.Pattern] = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+:phase ([a-z_]+)")
     # the driver's lines
     STAMP_PATTERN: ClassVar[re.Pattern] = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+:")
     STAMP_FORMAT: ClassVar[str] = "%Y-%m-%d %H:%M:%S"  # their local time: as text, it sorts as time does
-    WAIT_PHASES: ClassVar[tuple[str, ...]] = ("gen", "step")  # the trainer waits for its batch
+    GEN_PHASE: ClassVar[str] = "gen"  # the trainer waits for its batch
+    UPDATE_PHASE: ClassVar[str] = "update_actor"
+    SAVE_PHASE: ClassVar[str] = "save_checkpoint"
+    WAIT_PHASES: ClassVar[tuple[str, ...]] = (GEN_PHASE, "step")  # the trainer waits for its batch
     # bytes read back from a log's end: the metrics' last record; the driver log's first window, doubled until it holds
     # the step's start
     TAIL_BYTES: ClassVar[int] = 400_000
     TRAINING_TIMERS: ClassVar[tuple[str, ...]] = (
         "old_log_prob",
         "adv",
-        "update_actor",
+        UPDATE_PHASE,
         "update_weights",
-        "save_checkpoint",
+        SAVE_PHASE,
     )
+    # a step's metrics: a file per launch, its records' timers under "data"; or, without one, the run's one file of flat
+    # records, whose step time past the wait for its batch is the trainer's
+    LAUNCH_METRICS_GLOB: ClassVar[str] = "metrics_*.jsonl"
+    RUN_METRICS_NAME: ClassVar[str] = "metrics.jsonl"
+    STEP_TIME_KEY: ClassVar[str] = "time/step_s"
+    WAIT_TIME_KEY: ClassVar[str] = "time/wait_s"
 
     @classmethod
     def read(cls, path: str, batch_groups: int, launch_time: float) -> DriverLog:
@@ -100,18 +112,27 @@ class DriverLog:
 
     @classmethod
     def _expected_training_s(cls, run_dir: str) -> float | None:
-        """The trainer-side seconds of the last finished step (old log-probs to checkpoint), from its metrics record."""
-        for path in sorted(glob.glob(os.path.join(run_dir, "metrics_*.jsonl")), key=os.path.getmtime, reverse=True):
+        """The trainer-side seconds of the last finished step (its batch taken to its checkpoint), from its metrics
+        record: the launches' files, newest first, or the run's one file."""
+        launch_paths = glob.glob(os.path.join(run_dir, cls.LAUNCH_METRICS_GLOB))
+        paths = sorted(launch_paths, key=os.path.getmtime, reverse=True) or glob.glob(
+            os.path.join(run_dir, cls.RUN_METRICS_NAME)
+        )
+
+        for path in paths:
             with open(path, "rb") as f:
                 f.seek(max(os.path.getsize(path) - cls.TAIL_BYTES, 0))
                 lines = f.read().decode("utf-8", errors="replace").splitlines()
 
             for line in reversed(lines):
                 try:
-                    data = json.loads(line).get("data", {})
+                    record = json.loads(line)
                 except ValueError:  # the first line of the tail is cut
                     continue
+                data = record.get("data", {})
                 if "timing_s/update_actor" in data:
                     return sum(data.get(f"timing_s/{timer}", 0.0) for timer in cls.TRAINING_TIMERS)
+                if cls.STEP_TIME_KEY in record:
+                    return record[cls.STEP_TIME_KEY] - record.get(cls.WAIT_TIME_KEY, 0.0)
 
         return None

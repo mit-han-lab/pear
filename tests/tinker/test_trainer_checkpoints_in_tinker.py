@@ -8,6 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from pear.tinker import trainer as trainer_module
 from pear.tinker.async_trainer import AsyncTrainer
+from pear.tinker.metrics_logger import MetricsLogger
 from pear.tinker.update import ReinforceUpdate
 from pear.utils.system_utils import BYTES_PER_GB
 from tinker_rigs import RecordingRestClient, RecordingServiceClient, RecordingTrainingClient, ScriptedRollout
@@ -31,8 +32,16 @@ def config(tmp_path) -> DictConfig:
             "model": {"name": "a/model", "lora_rank": 16, "max_context": 65536, "checkpoint": None},
             "data": {"train_files": [str(episode_file)], "train_batch_size": 2, "seed": 0, "suite_weights": None},
             "rollout": {"n": 2, "max_inflight_sessions": 4, "sampling_clients": 1},
-            "algorithm": {"filter_groups": True, "max_sample_age_s": 12 * 3600},
+            "algorithm": {
+                "filter_groups": True,
+                "max_sample_age_s": 12 * 3600,
+                "adv_estimator": "grpo",
+                "length_penalty_coeff": None,
+            },
             "trainer": {
+                "logger": ["console", "file"],
+                "project_name": "pear",
+                "experiment_name": None,
                 "total_training_steps": 2,
                 "keep_every": 0,
                 "keep_early_every": 0,
@@ -53,6 +62,7 @@ class Run:
         self.rollout = ScriptedRollout(script)
         self.updated_group_ns: list[int] = []
         self.trainer = AsyncTrainer(config)
+        self.trainer.metrics_logger = MetricsLogger(config, self.trainer.run_dir)  # as _play opens it
         monkeypatch.setattr(ReinforceUpdate, "__init__", lambda update, config: None)
         monkeypatch.setattr(ReinforceUpdate, "apply", self.apply)
 

@@ -84,7 +84,9 @@ def test_a_group_of_one_keeps_its_reward():
     [([True, False, False], True), ([False] * 3, False), ([True] * 3, False), ([True], False)],
 )
 def test_a_group_has_signal_when_its_trajectories_differ_in_success(successes, has_signal):
-    assert GroupAdvantage.has_signal(StandIns.group(successes, uid="group")) is has_signal
+    assert (
+        GroupAdvantage(UpdateConfig.of({}).algorithm).has_signal(StandIns.group(successes, uid="group")) is has_signal
+    )
 
 
 def test_an_update_is_stable_reinforce_on_the_advantages_at_token_mean_then_one_optimizer_step(groups, update):
