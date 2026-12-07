@@ -19,14 +19,18 @@ PATCH_DATE = "Mon, 17 Sep 2001 00:00:00 +0000"  # the date the export gives ever
 SHORT_COMMIT_LENGTH = 8  # the characters of the upstream commit that the scripts' messages show
 # a recipe of a model that runs another model's recipe with its own model file, its last line
 DELEGATION = re.compile(r'^exec bash "\$ROOT/(examples/models/[^"]+/train/run_\w+\.sh)" "\$@"$', re.MULTILINE)
-# the recipes that launch on a Ray cluster themselves, and the line by which each verifies verl's checkout before its
-# launch; the delegating recipes, whose recipe verifies it
+# the recipes that launch verl on a Ray cluster themselves, and the line by which each verifies verl's checkout before
+# its launch; the delegating recipes, whose recipe verifies it, and a training on Tinker (one that launches
+# pear.tinker.main, whatever its model), which launches no verl
 DELEGATING_RECIPES = sorted(
     path for path in REPO.glob("examples/models/*/train/run_*.sh") if DELEGATION.search(path.read_text())
 )
+TINKER_LAUNCH = "-m pear.tinker.main"
 RAY_RECIPES = sorted(
-    {*REPO.glob("examples/models/*/train/run_*.sh"), *REPO.glob("examples/eval/eval_*.sh")}
+    recipe
+    for recipe in {*REPO.glob("examples/models/*/train/run_*.sh"), *REPO.glob("examples/eval/eval_*.sh")}
     - {REPO / "examples/eval/eval_general.sh", *DELEGATING_RECIPES}
+    if TINKER_LAUNCH not in recipe.read_text()
 )
 CHECK_LINE = 'bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN/train.log"\n'
 LAUNCH_MODULE = "pear.eval.embodied"  # what the LIBERO evaluation recipe launches

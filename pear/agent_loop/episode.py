@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -54,3 +56,44 @@ class Episode:
     def is_success(result: dict[str, Any]) -> bool:
         """Returns whether ``result`` ends its episode with the task done: its action earned a reward."""
         return bool(result["done"]) and sum(float(reward) for reward in result["rewards"]) > 0.0
+
+
+class EpisodeFile:
+    """An episode file: its episodes, each one combination of a product's values, and their data source."""
+
+    def __init__(self, path: str) -> None:
+        # {"env_class": <a family's env class>, "data_source": <env key>, "env": {<key>: [values] | "a-b", ...} or a
+        # list of such products}: an episode's env args are the env class's kwargs, played by that env_class's tool
+        with open(path) as f:
+            self.content = json.load(f)
+
+        self.env_class: str = self.content["env_class"]  # the family's env class, by its path
+
+    def episodes(self) -> list[dict[str, Any]]:
+        """Returns the env args of every episode of the file, in the order of its products."""
+        products = self.content["env"] if isinstance(self.content["env"], list) else [self.content["env"]]
+        episodes = []
+
+        for product in products:
+            values = [self.parse_range(v) if isinstance(v, str) else list(v) for v in product.values()]
+            episodes += [dict(zip(product, combination)) for combination in itertools.product(*values)]
+
+        return episodes
+
+    def data_source(self, env_args: dict[str, Any]) -> str:
+        """Returns what an episode's metrics are filed under: its value of the file's data_source key."""
+        return str(env_args[self.content["data_source"]])
+
+    @staticmethod
+    def parse_range(ranges: str) -> list[int]:
+        """Returns the integers of comma-separated numbers and inclusive ranges, as "0-3,7" gives 0, 1, 2, 3, 7."""
+        numbers: list[int] = []
+
+        for part in ranges.split(","):
+            if "-" in part:
+                first, last = part.split("-")
+                numbers.extend(range(int(first), int(last) + 1))
+            elif part.strip():
+                numbers.append(int(part))
+
+        return numbers

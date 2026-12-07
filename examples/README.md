@@ -7,5 +7,10 @@ recipe runs on the head of a Ray cluster, and its extra arguments are Hydra over
   - **[train](models/qwen3_8_27b_pear/train/README.md)**: Robot-use RL in three stages, on LIBERO and RoboDojo
   - **[deploy](models/qwen3_8_27b_pear/deploy/README.md)**: Served by vLLM on one GB300 or RTX 5090, and the robot
     station that runs with it
+- **[models/inkling_2_mini_pear](models/inkling_2_mini_pear)**: Inkling 2 Mini's recipes on Tinker, which serves and
+  trains the model, on CPU machines
+  - **[train](models/inkling_2_mini_pear/train/README.md)**: Robot-use RL on LIBERO, stage 1
+- **[models/inkling_2_small_pear](models/inkling_2_small_pear)**: Inkling 2 Small's recipes on Tinker, paid only
+  - **[train](models/inkling_2_small_pear/train/README.md)**: Robot-use RL on LIBERO, stage 1
 - **[eval](eval/README.md)**: One evaluation per benchmark: LIBERO, LIBERO-Plus, LIBERO-Pro, RoboDojo, RoboLab-120
-  and nine general benchmarks
+  and nine general benchmarks; [eval/tinker](eval/tinker) runs LIBERO for a model on Tinker

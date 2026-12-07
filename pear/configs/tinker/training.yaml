@@ -1,0 +1,53 @@
+# The config of `python -m pear.tinker.main`: base.yaml with the training's algorithm, GRPO with DAPO's group
+# filter, fully asynchronous: sampling never waits for an update. A stage's recipe sets its run's own values.
+defaults:
+  - base
+  - _self_
+
+model:
+  lora_rank: 32  # of the adapter Tinker trains
+
+data:
+  train_batch_size: 128  # the groups with signal an update trains on, exactly: verl's key, as in training.yaml
+
+algorithm:
+  # DAPO's group filter: a group whose trajectories all succeed or all fail has no advantage and is not trained on;
+  # new groups replace such groups until the update has its groups
+  filter_groups: true
+  # the loss is Tinker's stable_reinforce, on each turn's sequence as the service recorded it (sampling in the
+  # training's session): a request naming a sampled sequence the service no longer keeps ends the session, so a group
+  # whose oldest turn is older than this is dropped before an update (rollout/expired_groups, tokens/expired_*)
+  max_sample_age_s: 72000  # 20 hours
+  # how the batch's response tokens weigh: token-mean, each token the same, so a trajectory by its tokens;
+  # seq-mean-token-mean, each trajectory the same, the run's choice
+  loss_agg_mode: seq-mean-token-mean
+
+# Tinker's AdamW, one step per update
+optim:
+  learning_rate: ???  # an adapter's: about ten times a full fine-tuning's
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1.0e-8
+  weight_decay: 0.0
+  grad_clip_norm: 0.0  # no clipping
+
+trainer:
+  total_training_steps: 1000  # the most steps a run takes
+  # besides the two rolling checkpoints a run resumes from, checkpoints that stay (keep_step_<step>, with the weights
+  # an evaluation samples from): every keep_early_every steps up to keep_early_until, every keep_every after; 0: none
+  keep_every: 10
+  keep_early_every: 2
+  keep_early_until: 10
+  # the longest a run may go without an update before it ends (NoProgress): more than algorithm.max_sample_age_s, so
+  # that a batch can fill within the age limit at least once; null: no limit
+  max_update_interval_s: 172800  # 48 hours
+
+# sampling never stops: rollout.max_inflight_sessions // rollout.n groups sample at once, a slot freed as soon as its
+# group ends, every turn of a group on the weights of the update it was issued on
+async_rollout:
+  # the updates a group may train after the one it was issued on: past it a group under way starts over on the newest
+  # weights, a finished one is dropped; null: no limit
+  max_staleness: 2
+  # the groups waiting for an update and those under way, together at most this many: past it a freed slot stays
+  # empty until the update takes some (backpressure); null: two updates' (2 x data.train_batch_size)
+  max_waiting_groups: null

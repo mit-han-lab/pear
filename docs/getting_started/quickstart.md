@@ -98,3 +98,5 @@ The records and the summary land in `$RUN/val_dumps/eval_<step>.jsonl` and `$RUN
 
 - [Robot-Use RL with Qwen3.8-27B](../../examples/models/qwen3_8_27b_pear/train/README.md): stages 2 and 3
 - [Evaluation](../../examples/eval/README.md): the other benchmarks
+- [Robot-Use RL with Inkling 2 Mini on Tinker](../../examples/models/inkling_2_mini_pear/train/README.md): RL on CPU machines only
+- [Robot-Use RL with Inkling 2 Small on Tinker](../../examples/models/inkling_2_small_pear/train/README.md): the same, paid only

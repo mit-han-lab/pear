@@ -19,6 +19,7 @@ ENVIRONMENT_DIRS = {
     "evalscope": INSTALL_DIR / "evalscope",
     "station": INSTALL_DIR / "station",
     "claude_code": INSTALL_DIR / "claude_code",
+    "tinker": INSTALL_DIR / "tinker",
 }
 ENVIRONMENTS = tuple(ENVIRONMENT_DIRS)
 # the environment whose pins each extra of pyproject.toml is installed at: the one of its name, and the training
@@ -131,6 +132,12 @@ def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_their_index_s_cu
 def test_a_robodojo_machine_s_ray_and_numpy_are_the_training_environment_s(package):
     # a machine joins only a Ray cluster of its own Ray version, and exchanges arrays with it
     assert PinFile.of_environment("robodojo")[package] == PinFile.of_environment("verl")[package]
+
+
+@pytest.mark.parametrize("package", ["ray", "numpy"])
+def test_the_ray_and_numpy_of_a_run_on_tinker_are_the_training_environment_s(package):
+    # its machines form the kind of cluster the training's do, with the simulator families' servers on it
+    assert PinFile.of_environment("tinker")[package] == PinFile.of_environment("verl")[package]
 
 
 def test_the_two_conda_prefixes_share_one_list_and_differ_in_two_packages():

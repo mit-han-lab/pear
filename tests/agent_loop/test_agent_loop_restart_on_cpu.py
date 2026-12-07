@@ -7,6 +7,7 @@ import pytest
 
 from pear.agent_loop.agent_loop import PearAgentLoop
 from pear.agent_loop.episode import EndReason, Episode
+from pear.agent_loop.trajectory import TrajectoryShell
 from pear.monitor.progress_tracker import ProgressTracker
 from pear.sim.env import EpisodeLost
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
@@ -93,7 +94,10 @@ def test_the_end_record_names_the_end_reason_by_its_plain_text(monkeypatch):
 
 @pytest.mark.parametrize(
     "failures",
-    [[EpisodeLost("the process crashed")] * (PearAgentLoop.MAX_RESTARTS + 1), [RuntimeError("the trajectory failed")]],
+    [
+        [EpisodeLost("the process crashed")] * (TrajectoryShell.MAX_RESTARTS + 1),
+        [RuntimeError("the trajectory failed")],
+    ],
 )
 def test_a_trajectory_fails_on_its_last_lost_run_or_any_other_error_its_episodes_closed(monkeypatch, failures):
     harness = RestartHarness(monkeypatch, *failures)

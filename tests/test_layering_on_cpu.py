@@ -36,6 +36,8 @@ CLIENT_PART = "agent_loop.clients"  # the model clients: text and images in, an 
 ROBOT_SIDE = "control"  # what a client imports nothing of, though the order has it before the clients
 # a word of a line: YAM, the YAM of YAMRobot, the so101 of so101_arm; yaml is one word, and no yam
 WORD = re.compile(r"[A-Z0-9]+(?![a-z])|[A-Za-z][a-z0-9]*")
+TINKER = PEAR / "tinker"  # a run on Tinker, installed without the GPU stack
+GPU_STACK = ("verl", "vllm", "transfer_queue", "tensordict")  # what the tinker environment does not install
 
 
 class StationImports:
@@ -77,6 +79,57 @@ class StationImports:
     def is_within(name: str, part: str) -> bool:
         """Whether a module or an imported name is the station's ``part`` or below it."""
         return f"{name}.".startswith(f"{STATION_MODULE}.{part}.")
+
+
+class TinkerImports:
+    """The modules of pear a run on Tinker imports, from pear/tinker on, and what each imports outside pear."""
+
+    @staticmethod
+    def module_of(path) -> str:
+        return ".".join(path.relative_to(REPO).with_suffix("").parts).removesuffix(".__init__")
+
+    @staticmethod
+    def path_of(module: str):
+        """Returns the file of a module of pear, None when none is one (a name a module defines)."""
+        base = REPO.joinpath(*module.split("."))
+        for path in (base.with_suffix(".py"), base / "__init__.py"):
+            if path.is_file():
+                return path
+        return None
+
+    @classmethod
+    def imported(cls, path) -> list[tuple[int, str]]:
+        """Returns (line, module) for every import of the file, a lazy one included, relative ones resolved."""
+        module = cls.module_of(path)
+        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        found = []
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                found += [(node.lineno, alias.name) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = package.rsplit(".", node.level - 1)[0] if node.level else ""
+                source = ".".join(part for part in (base, node.module) if part)
+                # an imported name may be a module of its own (from pear.tinker import run)
+                found += [(node.lineno, f"{source}.{alias.name}") for alias in node.names]
+                found.append((node.lineno, source))
+        return found
+
+    @classmethod
+    def closure(cls) -> list[str]:
+        """Returns file:line: module for every import of the GPU stack in pear/tinker or the pear modules it reaches."""
+        pending = [cls.module_of(path) for path in Repository.files(f"{TINKER.relative_to(REPO)}/**/*.py")]
+        seen, offending = set(pending), []
+        while pending:
+            path = cls.path_of(pending.pop())
+            if path is None:
+                continue
+            for line, name in cls.imported(path):
+                if name.split(".")[0] in GPU_STACK:
+                    offending.append(f"{path.relative_to(REPO)}:{line}: {name}")
+                elif name.startswith("pear.") and name not in seen and cls.path_of(name) is not None:
+                    seen.add(name)
+                    pending.append(name)
+        return offending
 
 
 @pytest.fixture(scope="module")
@@ -154,3 +207,9 @@ def test_a_robot_s_package_imports_no_other_robot_s(station_imports):
 
     assert len(robots) > 1
     assert not foreign_imports
+
+
+def test_a_run_on_tinker_imports_nothing_of_the_gpu_stack():
+    # pear/tinker and every module of pear it reaches, at any depth: the tinker environment installs none of it
+    assert TinkerImports.path_of("pear.tinker.main") is not None
+    assert not TinkerImports.closure()

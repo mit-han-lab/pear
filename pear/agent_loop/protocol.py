@@ -25,6 +25,21 @@ class JsonBlockProtocol:
         """Returns the text of a user turn: the parts' quantities as JSON, then ``reminder``."""
         return json.dumps(state) + "\n\n" + reminder
 
+    @classmethod
+    def action_block(cls, answer: str) -> str:
+        """Returns the last json block of ``answer``, what follows the model's thinking, and raises NoAction when it
+        has no usable one."""
+        blocks = cls.JSON_BLOCK_PATTERN.findall(answer)
+        if not blocks:
+            raise NoAction("no ```json block found")
+
+        try:
+            json.loads(blocks[-1])
+        except json.JSONDecodeError as exc:
+            raise NoAction(f"the ```json block is not valid JSON ({exc.msg} at line {exc.lineno})") from None
+
+        return blocks[-1]
+
     @staticmethod
     def check_action(action: Any, schema: dict[str, tuple[str, ...]]) -> None:
         """Raises InvalidAction unless ``action`` gives every quantity of every part of ``schema`` as a finite
@@ -43,3 +58,7 @@ class JsonBlockProtocol:
 
 class InvalidAction(ValueError):
     """Raised for an answer whose json block is no action of the family's schema; its message is the reason."""
+
+
+class NoAction(ValueError):
+    """Raised for an answer without a usable ```json block; its message is the reason."""

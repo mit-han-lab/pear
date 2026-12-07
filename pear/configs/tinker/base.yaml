@@ -1,0 +1,61 @@
+# What every run on Tinker sets: the model Tinker serves and trains, the rollout and the Ray cluster the driver joins.
+# training.yaml (pear.tinker.main) and embodied.yaml (pear.tinker.evaluation) compose it; the recipes
+# in examples/ set a run's own values as overrides.
+run_dir: ???  # the run's directory, resolved: a recipe's RUN
+
+model:
+  name: ???  # the model's Tinker ID
+  renderer: null  # the Tinker cookbook's renderer, by its name; null: the one the cookbook recommends for the model
+  # what the renderer takes beside a conversation's messages, the same in every prompt of the run
+  render_kwargs: {}
+  max_context: ???  # the tokens of the longest sequence the model's training takes: an episode ends within it
+  checkpoint: null  # a Tinker path of weights the run starts from; null: the base model's
+
+data:
+  train_files: []  # the episode files a training draws from (pear/agent_loop/episode.py)
+  val_files: []  # an evaluation's
+  seed: 0  # of the order the training draws its episodes in
+  # by data source (an episode file's data_source value), how many times an episode of it counts in a training's draw
+  # (0: never; one not named: 1), as {<data source>: <weight>}; null: every episode once
+  suite_weights: null
+
+rollout:
+  n: 8  # the trajectories of a group: one episode's
+  tool_config_path: ???  # the run's environment families
+  max_response_tokens: ???  # the response tokens of an episode, every token after its initial prompt
+  # the trajectories that run at once: each holds a session of the service and, while it acts, a simulator
+  max_inflight_sessions: ???
+  # the sampling clients in the training's session: 1 samples on the training client's own; more publish each step's
+  # weights to that many worker processes (pear/tinker/sampling_workers.py), each with its own SDK upload window, a
+  # trajectory on one of them from its first turn to its last
+  sampling_clients: 1
+  sampler_weights_ttl_seconds: 86400  # 24 hours: how long the service keeps a step's weights saved for sampling
+  # a sampling worker that dies or stalls fails its requests (their groups fail) and starts again, this many times in
+  # all over the run; past it the run ends
+  sampling_worker_restarts: 3
+  sampling_worker_heartbeat_s: 10  # how often a worker tells the driver it lives
+  # a worker with requests under way that sends nothing (no answer, no heartbeat) this long is lost
+  sampling_worker_stall_s: 300
+  # a request unanswered this long fails alone (its group with it): far more than the slowest turn
+  sampling_request_timeout_s: 2700  # 45 minutes
+  # the bytes of a worker's requests on their way into its pipe at once (a prompt carries its episode's frames), in
+  # MiB (2**20 bytes, BYTES_PER_MIB)
+  sampling_worker_send_mb: 64
+  # the full policy: below top_p 1.0 the sampler's distribution is truncated while the update's log-probs cover the
+  # whole vocabulary
+  sampling:
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+
+# what a training's and an evaluation's driver both read; an entry point's config adds its own
+trainer:
+  # from the end of the run's play (or its failure) the process ends within this many seconds: past them every
+  # thread's stack is written to the log and it exits at once
+  exit_timeout_s: 900
+
+ray_init:
+  address: auto  # the cluster of the run's simulators, started with scripts/start_ray_node.sh
+  runtime_env:
+    # what the cluster's workers read: a recipe adds its tree's and its families'
+    env_vars: {}

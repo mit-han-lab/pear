@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 
-from pear.utils.file_utils import append_line, write_text_atomically
+from pear.utils.file_utils import append_line, write_text_atomically, write_text_durably
 from repository import REPO
 
 # a locale whose encoding is ASCII, with Python's UTF-8 mode and its locale coercion off: what open() would write
@@ -25,6 +25,21 @@ def test_an_atomic_write_replaces_the_file_and_leaves_no_temporary_one(tmp_path)
 
     assert path.read_text() == "new"
     assert sorted(file.name for file in tmp_path.iterdir()) == ["numbers.json"]
+
+
+def test_a_durable_write_syncs_the_file_before_its_rename_and_its_directory_after(tmp_path, monkeypatch):
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(
+        os, "fsync", lambda fd: events.append(("fsync", os.readlink(f"/proc/self/fd/{fd}"))) or real_fsync(fd)
+    )
+    monkeypatch.setattr(os, "replace", lambda a, b: events.append(("replace", str(b))) or real_replace(a, b))
+    path = tmp_path / "state.json"
+
+    write_text_durably(path, '{"step": 3}')
+
+    assert events == [("fsync", f"{path}.tmp"), ("replace", str(path)), ("fsync", str(tmp_path))]
+    assert path.read_text() == '{"step": 3}'
 
 
 def test_an_appended_line_follows_the_lines_before_it(tmp_path):

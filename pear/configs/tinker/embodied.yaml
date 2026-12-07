@@ -1,0 +1,15 @@
+# The config of `python -m pear.tinker.evaluation`: what every run on Tinker sets (base.yaml) with the
+# evaluation's values. An evaluation's recipe sets its run's own values as overrides.
+defaults:
+  - base
+  - _self_
+
+trainer:
+  eval_step: ???  # an integer, the step of the evaluated checkpoint: in the names of the records
+
+rollout:
+  n: 1  # one trajectory an episode
+  sampling:
+    temperature: 1.0
+    top_p: 0.95
+    top_k: -1
