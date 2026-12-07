@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import os
 import queue
 import socket
@@ -19,6 +20,7 @@ from ray.exceptions import GetTimeoutError
 from pear.sim.env import BaseEnv, EpisodeLost, StatefulEnv
 from pear.sim.schemas import ServerContext
 from pear.utils.ray_utils import ON_RAY_HEAD
+from pear.utils.system_utils import BYTES_PER_GB, resident_bytes
 
 
 class ProcessState(Enum):
@@ -37,6 +39,8 @@ class Server:
     FIRST_START_ATTEMPT_N = 3  # a process that ends in its first start this many times in a row means a broken setup
     FAILED_EXIT_STATUS = 1  # the exit status of a server when a process's daemon failed: Ray starts it again
     LOG_FILE_NAME = "server.log"  # the server's own log, next to its processes'
+    MIN_CALLS_BEFORE_RECYCLE = 50  # a process serves at least this many calls before its memory can recycle it
+    RECYCLE_EXIT_TIMEOUT_S = 30.0  # a recycled process's time to end once its pipe closed, before it is killed
 
     def __init__(self, env_class: type[BaseEnv], config: dict) -> None:
         self.env_class = env_class  # Ray passes it by its module and name: the family's packages are present here
@@ -51,10 +55,20 @@ class Server:
         self.processes, max_concurrent_start_n = env_class.setup_env(context)
         self.states = [ProcessState.UNAVAILABLE] * len(self.processes)
         self.episode_uids: list[str | None] = [None] * len(self.processes)
+        # the episodes whose open waits for an idle process, and those of them whose close came first (its caller was
+        # cancelled): such an open frees the process it gets at once
+        self.opening_uids: set[str] = set()
+        self.closed_early_uids: set[str] = set()
         self.idle_indices: queue.Queue[int] = queue.Queue()  # the processes found idle, for the calls to acquire
         self.state_condition = threading.Condition()  # a process's daemon waits on it until nothing uses the process
         self.start_permits = threading.Semaphore(max_concurrent_start_n)  # each held from a start to its ready message
         self.call_threads = ThreadPoolExecutor(max_workers=len(self.processes))  # the calls' blocking waits
+        # a stateless process whose resident memory passed max_process_rss_gb after a call, once it served
+        # MIN_CALLS_BEFORE_RECYCLE calls since its start, is ended and started anew (what its env leaves behind call
+        # after call): RECYCLE_EXIT_TIMEOUT_S to end once its pipe closed, then killed; no limit: never
+        max_rss_gb = config.get("max_process_rss_gb")
+        self.max_process_rss_bytes = None if max_rss_gb is None else float(max_rss_gb) * BYTES_PER_GB
+        self.call_ns = [0] * len(self.processes)  # each process's calls since its start
 
         # a process dies with the thread that started it (die_with_parent): its daemon, which lives as long as the
         # server and resolves the process's first start
@@ -88,7 +102,12 @@ class Server:
             except EpisodeLost as exc:  # its process ended or hung: its daemon starts it again
                 last_error = exc
                 continue
-            self._release(index)
+            self.call_ns[index] += 1
+            rss_gb = self._outgrown_gb(index)
+            if rss_gb is None:
+                self._release(index)
+            else:  # between two calls a stateless process holds nothing of an episode; the reply goes back at once
+                threading.Thread(target=self._recycle, args=(index, rss_gb), daemon=True).start()
             return reply
 
         raise RuntimeError(f"the simulator process failed {self.ROLLOUT_ATTEMPT_N} times in a row: {last_error}")
@@ -96,7 +115,15 @@ class Server:
     async def open(self, uid: str, env_args: dict[str, Any]) -> bytes:
         """Returns an idle process's reply to the open of the episode ``uid`` of ``env_args`` as the process pickled it;
         the process keeps the episode until its close."""
-        index = await self._acquire(uid)
+        self.opening_uids.add(uid)
+        try:
+            index = await self._acquire(uid)
+        finally:
+            self.opening_uids.discard(uid)
+        if uid in self.closed_early_uids:
+            self.closed_early_uids.discard(uid)
+            self._restart(index)
+            raise EpisodeLost(f"{self.name}: the episode {uid} was closed before its open")
 
         return await self._call(index, {"op": StatefulEnv.OPEN_OP, "env_args": env_args}, self.env_class.OPEN_TIMEOUT_S)
 
@@ -113,6 +140,8 @@ class Server:
         index = self._index(uid)
         if index is not None:  # (not when the episode was lost with its process)
             self._restart(index)
+        elif uid in self.opening_uids:  # its open still waits for a process: it frees the one it gets
+            self.closed_early_uids.add(uid)
 
     def _daemon(self, index: int, first_start: Future) -> None:
         """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
@@ -121,12 +150,13 @@ class Server:
         try:
             # a start, then the wait for its end, again and again: a process is started anew each time it ended
             while True:
+                self.call_ns[index] = 0
                 with self.start_permits:
                     process.start()
                     try:
                         is_ready = process.wait_ready(self.env_class.START_TIMEOUT_S)
                     except TimeoutError:  # hung in its start: the process and this start permit would never come back
-                        self.log(f"{process.name} hung in start {process.start_n}, killed")
+                        self._log_quietly(f"{process.name} hung in start {process.start_n}, killed")
                         process.wait_or_kill(0)
                         is_ready = False
                 if is_ready:  # past its start: idle, for a call to acquire
@@ -141,7 +171,7 @@ class Server:
                     self.states[index] = ProcessState.UNAVAILABLE
                 process.close()
                 if process.poll() != 0:  # 0: its episode ended
-                    self.log(f"{process.name} exited with {process.poll()} after start {process.start_n}")
+                    self._log_quietly(f"{process.name} exited with {process.poll()} after start {process.start_n}")
 
                 if not first_start.done() and process.start_n == self.FIRST_START_ATTEMPT_N:  # a broken setup
                     first_start.set_exception(
@@ -153,7 +183,7 @@ class Server:
                     )
                     return
         except BaseException:  # a failure of the daemon itself: the server ends, visibly, and Ray starts it again
-            self.log(f"failed\n{traceback.format_exc()}")
+            self._log_quietly(f"failed\n{traceback.format_exc()}")  # the exit below comes whether or not it was logged
             os._exit(self.FAILED_EXIT_STATUS)
 
     async def _acquire(self, uid: str | None) -> int:
@@ -181,6 +211,45 @@ class Server:
         self._restart(index)
         raise EpisodeLost(f"{self.name} {process.name} after start {process.start_n}: {type(error).__name__}: {error}")
 
+    def _outgrown_gb(self, index: int) -> float | None:
+        """Process ``index``'s resident memory in GB when it passed max_process_rss_gb after serving
+        MIN_CALLS_BEFORE_RECYCLE calls; None when it did not, no limit is set or the memory cannot be read."""
+        if self.max_process_rss_bytes is None or self.call_ns[index] < self.MIN_CALLS_BEFORE_RECYCLE:
+            return None
+        rss_bytes = resident_bytes(self.processes[index].popen.pid)  # 0 once it ended meanwhile, or without /proc
+
+        return rss_bytes / BYTES_PER_GB if rss_bytes > self.max_process_rss_bytes else None
+
+    def _recycle(self, index: int, rss_gb: float) -> None:
+        """Ends process ``index`` for its memory, on a thread of its own while the process stays in use."""
+        # its pipe closed, the process killed past RECYCLE_EXIT_TIMEOUT_S, then the restart that lets its daemon start
+        # the next
+        process, call_n = self.processes[index], self.call_ns[index]
+        try:
+            process.close()  # a stateless process ends by itself once its pipe closed
+            process.wait_or_kill(self.RECYCLE_EXIT_TIMEOUT_S)
+            # its daemon starts the next only once this one ended (its wait has no limit): one that outlived the kill
+            # keeps the slot unavailable, the failure logged
+            if process.poll() is None:
+                self._log_quietly(
+                    f"{process.name} outlived the kill of its recycle at {rss_gb:.2f} GB: slot unavailable"
+                )
+            else:
+                self._log_quietly(
+                    f"{process.name} at {rss_gb:.2f} GB, {call_n} calls into start {process.start_n}: ended"
+                )
+        except Exception:  # the restart below still frees the slot for its daemon
+            self._log_quietly(f"{process.name}'s recycle failed\n{traceback.format_exc()}")
+        finally:
+            self._restart(index)
+
+    def _log_quietly(self, message: str) -> None:
+        """Appends a diagnostic ``message`` to the server's log; a log that cannot be written changes nothing else."""
+        try:
+            self.log(message)
+        except OSError:
+            pass
+
     def _release(self, index: int) -> None:
         """Releases process ``index`` as idle (past its start, or after a stateless call) for the next call to
         acquire."""
@@ -203,6 +272,40 @@ class Server:
             return self.episode_uids.index(uid) if uid in self.episode_uids else None
 
 
+class ServerLending:
+    """The free servers of a pool and the calls waiting for one, matched on one event loop."""
+
+    def __init__(self) -> None:
+        self.free_servers: list[tuple[Any, Any]] = []  # (server, the key its process is warm on, or None), oldest first
+        self.waiters: collections.deque[asyncio.Future] = collections.deque()  # the calls without a server, in order
+
+    async def acquire(self, key: Any = None) -> Any:
+        """A free server (waiting for one): warm on ``key`` if a free one is."""
+        if self.free_servers:
+            warm_indices = (
+                i for i, (_, warm_key) in enumerate(self.free_servers) if key is not None and warm_key == key
+            )
+            return self.free_servers.pop(next(warm_indices, 0))[0]  # one warm on key, else the one free longest
+        waiter = asyncio.get_running_loop().create_future()
+        self.waiters.append(waiter)
+        try:
+            return await waiter  # a call cancelled while it waits leaves a cancelled future, which put skips
+        except BaseException:
+            # cancelled after put gave it a server but before it resumed: the server goes back, never lost
+            if waiter.done() and not waiter.cancelled():
+                self.put(waiter.result())
+            raise
+
+    def put(self, server: Any, key: Any = None) -> None:
+        """``server`` free again, its process warm on ``key`` (None: on nothing known)."""
+        while self.waiters:
+            waiter = self.waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(server)
+                return
+        self.free_servers.append((server, key))
+
+
 class ServerPool:
     """A Ray actor on the cluster's head machine that starts the run's servers of one env class and lends them to the
     agent loops: the driver creates it (start) and holds it for the run, and each agent-loop process's client finds it
@@ -218,7 +321,7 @@ class ServerPool:
         # Ray starts a server that went away again, wherever it finds the resources
         server_class = ray.remote(Server).options(max_restarts=self.SERVER_MAX_RESTARTS, **env_class.SERVER_RESOURCES)
         self.servers = [server_class.remote(env_class, config) for _ in range(server_n)]
-        self.free_servers: asyncio.Queue[ActorHandle] = asyncio.Queue()
+        self.lending = ServerLending()
 
     @classmethod
     def start(cls, env_class: type[BaseEnv], config: dict) -> ActorHandle:
@@ -257,15 +360,17 @@ class ServerPool:
         for index in range(max(process_ns)):
             for server, process_n in zip(self.servers, process_ns):
                 if index < process_n:
-                    self.free_servers.put_nowait(server)
+                    self.lending.put(server)
 
-    async def acquire(self) -> ActorHandle:
-        """Takes a free server off the free list (waiting for one) and returns it."""
-        return await self.free_servers.get()
+    async def acquire(self, key: Any = None) -> ActorHandle:
+        """Takes a free server (waiting for one) and returns it: one whose process is warm on ``key`` (the env class's
+        affinity_key of the call's episode) if a free one is."""
+        return await self.lending.acquire(key)
 
-    async def release(self, server: ActorHandle) -> None:
-        """Puts ``server`` back in the free list (on the pool's event loop, like every change of the list)."""
-        self.free_servers.put_nowait(server)
+    async def release(self, server: ActorHandle, key: Any = None) -> None:
+        """Puts ``server`` back, its process now warm on ``key`` (on the pool's event loop, like every change of the
+        free list)."""
+        self.lending.put(server, key)
 
     @staticmethod
     def name_of(env_class: type[BaseEnv]) -> str:

@@ -250,6 +250,29 @@ def test_an_open_waits_for_a_free_server(servers):
     assert opened[0]["env_args"] == {"task": 2} and opened[0]["pid"] != held["pid"]
 
 
+def test_an_open_cancelled_while_its_server_starts_a_process_frees_the_process_its_close_came_before(servers):
+    start_s = 3.0  # each start of the process: the second open waits in its server this long
+    servers.start(start_s=start_s)
+    asyncio.run(servers.client.open("e1", {"task": 1}))
+    asyncio.run(servers.client.close("e1"))  # the process ends and starts again
+
+    async def play():
+        call = asyncio.ensure_future(servers.client.open("e2", {"task": 2}))
+        await asyncio.to_thread(servers.until, lambda: servers.free_n() == 0)  # the server acquired for the open
+        await asyncio.sleep(start_s / 4)  # the open sent on to the server, waiting there for the process's start
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await servers.client.close("e2")  # as the trajectory's end closes it: before the open got its process
+
+        return await asyncio.wait_for(servers.client.open("e3", {"task": 3}), WAIT_S)
+
+    following = asyncio.run(play())
+
+    assert following["env_args"] == {"task": 3}  # the process came back to the server, not held by e2
+    assert ["open", '{"task":2}'] not in [mark[:-2] for mark in servers.marks()]
+
+
 @pytest.mark.parametrize("env_args, action", [({"task": 1}, {"crash": True}), ({"crash": True}, None)])
 def test_a_process_that_crashes_loses_its_episode_and_starts_again(servers, env_args, action):
     servers.start()

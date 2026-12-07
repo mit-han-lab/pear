@@ -4,8 +4,10 @@ import argparse
 import os
 import pickle
 import pkgutil
+import select
 import signal
 import subprocess
+import threading
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -20,6 +22,7 @@ class SimulatorProcess:
     file per start."""
 
     KILL_TIMEOUT_S = 10.0  # after SIGKILL, before a process stuck in the kernel is given up on
+    MS_PER_S = 1000  # select.poll's timeouts are in milliseconds
     # this repository's root, first on a process's path: its Python runs this module out of its server's tree
     PEAR_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,6 +53,12 @@ class SimulatorProcess:
         self.log_dir = log_dir
 
         self.popen: subprocess.Popen | None = None
+        # a descriptor of the started process itself: it tells of the process's end without reaping it; None where the
+        # platform has none
+        self.pidfd: int | None = None
+        # held around every reap and around the group's kill: an unreaped process keeps its pid, so its group's id
+        # names its own group alone while the lock is held
+        self.reap_lock = threading.Lock()
         self.conn: Connection | None = None  # the pipe to the process, from its start until it is closed
         self.start_n = 0
         self.log_path: Path | None = None  # the current start's log file
@@ -91,6 +100,10 @@ class SimulatorProcess:
 
         process_end.close()  # only the process's copy stays open: its exit closes the pipe
         self.conn = conn
+        # opened before anything can wait on the process, so before it can be reaped: the previous start's is done with
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+        self.pidfd = self._pidfd(self.popen.pid)
 
     def wait_ready(self, timeout: float | None) -> bool:
         """Waits up to ``timeout`` seconds (None: as long as it takes) for the ready message the process sends once it
@@ -121,21 +134,49 @@ class SimulatorProcess:
 
     def wait_or_kill(self, timeout: float | None) -> None:
         """Waits up to ``timeout`` seconds (None: as long as it takes) for the process to end, then kills its group."""
-        try:
-            self.popen.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(self.popen.pid, signal.SIGKILL)
-            except ProcessLookupError:  # the group ended since the wait gave up
-                pass
-            try:
-                self.popen.wait(timeout=self.KILL_TIMEOUT_S)
-            except subprocess.TimeoutExpired:  # stuck in the kernel: given up on, the next start is a new process
-                pass
+        if not self._ended(timeout):
+            with self.reap_lock:
+                # unreaped (running or a zombie), the process still holds its pid: the group's id names its group,
+                # whose every member (the children it started too) is killed; once reaped, nothing is signalled
+                if self.popen.returncode is None:
+                    try:
+                        os.killpg(self.popen.pid, signal.SIGKILL)
+                    except ProcessLookupError:  # the group ended since the wait gave up
+                        pass
+
+            # stuck in the kernel: given up on, the next start is a new process
+            if not self._ended(self.KILL_TIMEOUT_S):
+                return
+
+        self.poll()  # reaped
 
     def poll(self) -> int | None:
-        """Returns the process's exit status once it ended, None while it runs."""
-        return self.popen.poll()
+        """Returns the process's exit status once it ended (reaping it), None while it runs."""
+        with self.reap_lock:
+            return self.popen.poll()
+
+    @staticmethod
+    def _pidfd(pid: int) -> int | None:
+        """Returns a descriptor of process ``pid``, None where the platform gives none."""
+        try:
+            return os.pidfd_open(pid)
+        except (AttributeError, OSError):  # a Python built without it, or a kernel or seccomp filter that refuses it
+            return None
+
+    def _ended(self, timeout: float | None) -> bool:
+        """Waits up to ``timeout`` seconds (None: as long as it takes) for the process to end, without reaping it."""
+        if self.pidfd is None:  # no pidfd: the wait reaps, and the kill that may follow is the platform's best
+            try:
+                self.popen.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return False
+            return True
+
+        poller = select.poll()  # a pidfd is readable once its process ended; poll takes descriptors of any number
+        poller.register(self.pidfd, select.POLLIN)
+        ready_events = poller.poll(None if timeout is None else timeout * self.MS_PER_S)
+
+        return bool(ready_events)
 
 
 class SimulatorCommand:

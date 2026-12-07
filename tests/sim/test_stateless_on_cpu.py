@@ -31,7 +31,7 @@ from pathlib import Path
 import pear
 from pear.sim.env import StatelessEnv
 from pear.sim.process import SimulatorProcess
-from pear.sim.server import ServerPool
+from pear.sim.server import Server, ServerPool
 
 REPO = str(Path(pear.__file__).resolve().parents[1])
 
@@ -41,11 +41,16 @@ class EchoEnv(StatelessEnv):
     START_TIMEOUT_S = 60.0  # a child imports Python and pear in seconds
     ROLLOUT_TIMEOUT_S = 60.0  # a reply takes milliseconds, and seconds on a machine that is busy
     context_args = None  # those of the process context the process serves in, while it runs
+    lingers = False  # set by a "linger" action: the process does not end when its server closes its pipe
+    LINGER_S = 3600.0  # how long a lingering process stays after its pipe closed: past any test
 
     @classmethod
     def setup_env(cls, context):
         if context.config["rollout_timeout_s"]:  # of the test that hangs a call
             cls.ROLLOUT_TIMEOUT_S = context.config["rollout_timeout_s"]
+        # the server's own class attributes a test sets (its recycling limits): setup_env runs in the server's process
+        for name, value in context.config["server_attributes"].items():
+            setattr(Server, name, value)
 
         # one process, which finds this module on the path the test's Ray runtime env gives the server
         return [SimulatorProcess("sim", cls, sys.executable, [], dict(os.environ), REPO, context.log_dir)], 1
@@ -60,12 +65,16 @@ class EchoEnv(StatelessEnv):
         cls.context_args = context_args
         yield
         cls.context_args = None
+        if cls.lingers:
+            time.sleep(cls.LINGER_S)
 
     def __init__(self, task):
         self.task = task
 
     def rollout(self, history, action):
         what = action.get("do") if isinstance(action, dict) else None
+        if what == "linger":
+            type(self).lingers, what = True, None
         if what is not None and ("once" not in action or not Path(action["once"]).exists()):
             if "once" in action:
                 Path(action["once"]).touch()
@@ -112,11 +121,24 @@ class Servers(StartedPool):
         self.server_pool = None  # the pool the test started, held as the driver holds it
         self.client: StatelessClient | None = None
 
-    def start(self, server_n: int = 1, rollout_timeout_s: float | None = None) -> list:
+    def start(
+        self,
+        server_n: int = 1,
+        rollout_timeout_s: float | None = None,
+        max_process_rss_gb: float | None = None,
+        server_attributes: dict | None = None,
+    ) -> list:
         """Starts the pool of ``server_n`` servers of EchoEnv as the driver does, with the servers' ROLLOUT_TIMEOUT_S
-        ``rollout_timeout_s`` if given, makes a client after it and returns the servers."""
+        ``rollout_timeout_s``, their max_process_rss_gb and the Server class attributes ``server_attributes`` if given,
+        makes a client after it and returns the servers."""
         pool_class = importlib.import_module(self.env_class.__module__).InspectedPool
-        config = {"server_n": server_n, "log_dir": str(self.log_dir), "rollout_timeout_s": rollout_timeout_s}
+        config = {
+            "server_n": server_n,
+            "log_dir": str(self.log_dir),
+            "rollout_timeout_s": rollout_timeout_s,
+            "max_process_rss_gb": max_process_rss_gb,
+            "server_attributes": server_attributes or {},
+        }
         self.server_pool = pool_class.start(self.env_class, config)
         self.client = StatelessClient(self.env_class)
 
@@ -152,6 +174,125 @@ def test_every_call_of_an_episode_replays_it_on_a_server(servers):
     assert client.replay_by_uid == {}  # the closed episode forgotten
     assert opened["task"] == 1 and len({opened["pid"], first["pid"], second["pid"]}) == 1
     assert opened["context"] == []  # the process serves inside its env class's process context, given no arguments
+
+
+class TestProcessRecycling:
+    """A stateless process past its memory limit is started anew between two calls, its reply returned at once."""
+
+    TINY_GB = 1e-6  # every process passes it with its first call
+    HUGE_GB = 1000.0  # no process reaches it
+    SHORT_EXIT_S = 2.0  # a recycled process's time to end in the tests that make one linger
+    CALL_LIMIT_S = 60.0  # a call that waits longer than this waits for good
+
+    def play(self, client, actions: list) -> list:
+        """Opens the episode "e" and carries out ``actions``, each call bounded by CALL_LIMIT_S; returns the replies."""
+
+        async def bounded(call):
+            return await asyncio.wait_for(call, self.CALL_LIMIT_S)
+
+        async def calls():
+            replies = [await bounded(client.open("e", {"task": 1}))]
+            for action in actions:
+                replies.append(await bounded(client.step("e", action)))
+            return replies
+
+        return asyncio.run(calls())
+
+    def test_a_process_past_its_limit_is_started_anew_and_the_episode_goes_on_unchanged(self, servers):
+        servers.start(max_process_rss_gb=self.TINY_GB, server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 1})
+
+        opened, first, second = self.play(servers.client, ["a", "b"])
+
+        # each call in a fresh process, which replays the episode as any call does: every reply, its process's pid
+        # aside, what one process gives (test_every_call_of_an_episode_replays_it_on_a_server)
+        assert len({opened["pid"], first["pid"], second["pid"]}) == 3
+        replies = [{key: value for key, value in reply.items() if key != "pid"} for reply in (opened, first, second)]
+        assert replies == [
+            {"context": [], "task": 1, "history": [], "actions": []},
+            {"context": [], "task": 1, "history": [], "actions": ["a"]},
+            {"context": [], "task": 1, "history": ["a"], "actions": ["b"]},
+        ]
+        logs = "".join(path.read_text() for path in servers.log_dir.glob("*/server.log"))
+        assert logs.count(": ended") >= 2  # the recycles the next calls waited for
+
+    def test_a_process_under_its_limit_keeps_serving(self, servers):
+        servers.start(max_process_rss_gb=self.HUGE_GB, server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 1})
+
+        replies = self.play(servers.client, ["a"])
+
+        assert len({reply["pid"] for reply in replies}) == 1
+
+    def test_a_process_serves_its_minimum_of_calls_before_its_memory_recycles_it(self, servers):
+        servers.start(max_process_rss_gb=self.TINY_GB, server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 3})
+
+        replies = self.play(servers.client, ["a", "b", "c", "d"])
+
+        pids = [reply["pid"] for reply in replies]
+        assert pids[0] == pids[1] == pids[2] != pids[3] == pids[4]  # recycled after its third call, then again later
+
+    def test_a_log_that_cannot_be_written_neither_loses_the_reply_nor_the_process(self, servers):
+        servers.start(max_process_rss_gb=self.TINY_GB, server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 1})
+        logs = list(servers.log_dir.glob("*/server.log"))
+        for log in logs:
+            log.chmod(0o444)  # the disk refuses the server's diagnostics
+
+        try:
+            opened, first = self.play(servers.client, ["a"])
+        finally:
+            for log in logs:
+                log.chmod(0o644)
+
+        assert opened["pid"] != first["pid"] and first["actions"] == ["a"]  # recycled, the replies returned
+
+    def test_a_log_that_cannot_be_written_and_a_process_that_lingers_lose_no_slot(self, servers):
+        servers.start(
+            max_process_rss_gb=self.TINY_GB,
+            server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 1, "RECYCLE_EXIT_TIMEOUT_S": self.SHORT_EXIT_S},
+        )
+        logs = list(servers.log_dir.glob("*/server.log"))
+        for log in logs:
+            log.chmod(0o444)  # the killed process's exit status cannot be logged either
+
+        try:
+            opened, lingered, after = self.play(servers.client, [{"do": "linger"}, "b"])
+        finally:
+            for log in logs:
+                log.chmod(0o644)
+
+        assert len({opened["pid"], lingered["pid"], after["pid"]}) == 3 and after["actions"] == ["b"]
+
+    def test_the_process_after_a_killed_one_serves_on_past_the_kill_s_limit(self, servers):
+        servers.start(
+            max_process_rss_gb=self.TINY_GB,
+            server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 2, "RECYCLE_EXIT_TIMEOUT_S": self.SHORT_EXIT_S},
+        )
+
+        client = servers.client
+
+        async def calls():
+            opened = await asyncio.wait_for(client.open("e", {"task": 1}), self.CALL_LIMIT_S)
+            lingered = await asyncio.wait_for(client.step("e", {"do": "linger"}), self.CALL_LIMIT_S)
+            first = await asyncio.wait_for(client.step("e", "b"), self.CALL_LIMIT_S)
+            await asyncio.sleep(3 * self.SHORT_EXIT_S)  # past the limit the lingering process was killed at
+            second = await asyncio.wait_for(client.step("e", "c"), self.CALL_LIMIT_S)
+            return opened, lingered, first, second
+
+        # the first process lingers at its recycle and is killed; the next serves its two calls, the kill's limit apart
+        opened, lingered, first, second = asyncio.run(calls())
+
+        assert opened["pid"] == lingered["pid"] != first["pid"] == second["pid"]
+
+    def test_a_recycled_process_that_lingers_is_killed_within_its_limit_and_the_slot_serves_again(self, servers):
+        servers.start(
+            max_process_rss_gb=self.TINY_GB,
+            server_attributes={"MIN_CALLS_BEFORE_RECYCLE": 1, "RECYCLE_EXIT_TIMEOUT_S": self.SHORT_EXIT_S},
+        )
+
+        # the open's process is recycled and ends; the step's lingers when its pipe closes, and is killed
+        opened, lingered, after = self.play(servers.client, [{"do": "linger"}, "b"])
+
+        assert len({opened["pid"], lingered["pid"], after["pid"]}) == 3
+        assert after["history"] == [{"do": "linger"}] and after["actions"] == ["b"]
 
 
 def test_the_episodes_share_the_servers_each_call_its_own(servers):
@@ -235,6 +376,26 @@ def test_a_server_gone_for_good_leaves_the_calls_to_the_others(servers):
     assert servers.free_n() == 1  # the other one, released after each call
 
 
+def test_a_call_cancelled_while_it_waits_for_a_server_leaves_the_server_to_the_pool(servers):
+    [handle] = servers.start()
+    held = ray.get(servers.server_pool.acquire.remote())  # the only server, held: the call waits
+
+    async def play():
+        call = asyncio.ensure_future(servers.client.open("e", {"task": 1}))
+        await asyncio.to_thread(servers.until, lambda: servers.waiting_n() == 1)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        # Ray goes on with the acquire: the server freed now goes to it, and from it back to the pool
+        await servers.server_pool.release.remote(held)
+        await asyncio.to_thread(servers.until, lambda: servers.free_n() == 1)
+
+    asyncio.run(play())
+
+    assert held == handle and servers.waiting_n() == 0
+    assert asyncio.run(servers.client.open("e2", {"task": 2}))["task"] == 2  # the pool still has its server
+
+
 def test_a_server_that_ray_starts_again_takes_calls_again(servers):
     [handle] = servers.start()
     first = asyncio.run(servers.client.open("e1", {"task": 1}))
@@ -259,7 +420,7 @@ def test_a_client_finds_the_pool_the_driver_started_and_never_makes_one(servers)
 def test_a_pool_starts_as_many_servers_as_its_env_class_counts_on_the_cluster(servers):
     echo_env = importlib.import_module("echo_env")
 
-    config = {"server_n": 1, "log_dir": str(servers.log_dir), "rollout_timeout_s": None}
+    config = {"server_n": 1, "log_dir": str(servers.log_dir), "rollout_timeout_s": None, "server_attributes": {}}
     pool = echo_env.InspectedPool.start(echo_env.SlotCountedEchoEnv, config)
 
     assert len(ray.get(pool.server_handles.remote())) == SLOT_N
