@@ -7,8 +7,10 @@ import os
 
 os.environ.setdefault("__GL_SHADER_DISK_CACHE_PATH", f"/tmp/nvidia-glcache-{os.getuid()}")
 
+import copy
 import functools
 import logging
+import pickle
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,6 +29,40 @@ from pear.sim.schemas import EnvResult, ServerContext
 # imports it for setup_env and CAMERAS), and mujoco and robosuite only after _bind_rendering chose the GL device
 
 logger = logging.getLogger(__name__)
+
+
+class SnapshotCodec:
+    """Turns a tree of dicts, lists, plain values and numpy values into plain Python values, and back."""
+
+    TAG = "__numpy__"  # marks an encoded numpy value: its kind, dtype, shape and C-order bytes
+    ARRAY = "ndarray"
+    SCALAR = "scalar"
+
+    @classmethod
+    def encode(cls, value: Any) -> Any:
+        # plain values: pickle writes them the same way whatever process made them
+        if isinstance(value, np.ndarray):
+            return {cls.TAG: cls.ARRAY, "dtype": value.dtype.str, "shape": value.shape, "data": value.tobytes()}
+        if isinstance(value, np.generic):
+            return {cls.TAG: cls.SCALAR, "dtype": value.dtype.str, "shape": (), "data": value.tobytes()}
+        if isinstance(value, dict):
+            return {key: cls.encode(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(cls.encode(item) for item in value)
+
+        return value
+
+    @classmethod
+    def decode(cls, value: Any) -> Any:
+        if isinstance(value, dict) and cls.TAG in value:
+            array = np.frombuffer(value["data"], dtype=np.dtype(value["dtype"])).reshape(value["shape"]).copy()
+            return array if value[cls.TAG] == cls.ARRAY else array[()]
+        if isinstance(value, dict):
+            return {key: cls.decode(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(cls.decode(item) for item in value)
+
+        return value
 
 
 class LiberoEnv(StatelessEnv):
@@ -65,9 +101,63 @@ class LiberoEnv(StatelessEnv):
     ENVIRONMENT_PROMPT = Path(__file__).with_name("environment_prompt.md").read_text().strip()
     # beyond this the simulator process is hung, even in a replay of the longest episode (520 steps)
     ROLLOUT_TIMEOUT_S = 180.0
+    # a call takes the episode's snapshot (its scene's whole state after its last call) and restores it into the
+    # process's warm scene instead of replaying; without one, or one that does not restore, it replays
+    SNAPSHOTS = True
+    SNAPSHOT_VERSION = 1  # of a snapshot's layout: a snapshot of another version replays instead
+    # what a process's warm scene is of, and so what a server stays warm on: a task's scenes differ by trial only in
+    # MuJoCo's state, which a snapshot sets whole
+    WARM_FIELDS = ("suite", "task_id")
+    IMAGE_MODALITY = "image"  # robosuite's camera observables: their frames are rendered, never in a snapshot
+    # the Python-side state MuJoCo's state does not hold, by its holder: robosuite's env, each observable (its sampling
+    # clock and last value), the robot (its torques and buffers), the robot's controller (its goals and its view of the
+    # arm as of its last update) and its gripper (its command)
+    ENV_STATE = ("timestep", "cur_time", "done")
+    OBSERVABLE_STATE = ("_time_since_last_sample", "_current_delay", "_sampled", "_current_observed_value")
+    ROBOT_STATE = ("torques",)
+    ROBOT_BUFFERS = (
+        "recent_qpos",
+        "recent_actions",
+        "recent_torques",
+        "recent_ee_forcetorques",
+        "recent_ee_pose",
+        "recent_ee_vel",
+        "recent_ee_vel_buffer",
+        "recent_ee_acc",
+    )
+    CONTROLLER_STATE = (
+        "goal_pos",
+        "goal_ori",
+        "relative_ori",
+        "ori_ref",
+        "ee_pos",
+        "ee_ori_mat",
+        "ee_pos_vel",
+        "ee_ori_vel",
+        "joint_pos",
+        "joint_vel",
+        "J_pos",
+        "J_ori",
+        "J_full",
+        "mass_matrix",
+        "torques",
+        "new_update",
+        "initial_joint",
+        "initial_ee_pos",
+        "initial_ee_ori_mat",
+        "kp",
+        "kd",
+    )
+    GRIPPER_STATE = ("current_action",)
 
     # LIBERO benchmark object per suite (instruction, bddl file, init states), process-wide
     _benchmark_by_suite: dict[str, Any] = {}
+    _render_cache: dict[tuple, Any] = {}  # the skipped renders' stand-in frames by size, process-wide
+    # the process's one live scene, kept between calls (the episodes' envs share it): its warm key (WARM_FIELDS' values)
+    # and, for the snapshots, MuJoCo's integration state before its last physics step
+    _warm_scene: Any = None
+    _warm_key: tuple | None = None
+    _pre_step_state: np.ndarray | None = None
 
     def __init__(self, suite: str, task_id: int, trial_id: int) -> None:
         if suite not in self.MAX_STEP_N_BY_SUITE:
@@ -80,8 +170,7 @@ class LiberoEnv(StatelessEnv):
         self.task_id = int(task_id)
         self.trial_id = int(trial_id)
 
-        self.scene: Any = None  # the OffScreenRenderEnv of the current call
-        self._render_cache: dict[tuple, Any] = {}
+        self.scene: Any = None  # the OffScreenRenderEnv of the current call, the process's warm one: None between calls
 
         self._scene_cls = self._bind_rendering()
 
@@ -128,19 +217,35 @@ class LiberoEnv(StatelessEnv):
     def task_name(cls, env_args: dict[str, Any]) -> str:
         return f"{env_args['suite']}/task_{env_args['task_id']}"
 
-    def rollout(self, history: list[list[float]], action: dict[str, Any] | None) -> EnvResult:
-        """Replays ``history`` (native actions) unrendered from the episode's initial state and carries out ``action``
-        (None: the initial observation) within the suite's step budget."""
+    @classmethod
+    def affinity_key(cls, env_args: dict[str, Any]) -> tuple:
+        return tuple(env_args[field] for field in cls.WARM_FIELDS)
+
+    def rollout(
+        self, history: list[list[float]], action: dict[str, Any] | None, snapshot: bytes | None = None
+    ) -> EnvResult:
+        """Carries out ``action`` in the episode, restored from ``snapshot`` or else replayed from ``history``."""
+        # snapshot: the scene after the episode's last call, restored into the process's warm scene; without one, or one
+        # that does not restore, the native actions of history are replayed unrendered from the initial state. action
+        # None is the initial observation; the result's "snapshot" is the scene after it (None once the episode is done)
         max_step_n = self.MAX_STEP_N_BY_SUITE[self.suite]
         history = np.asarray(history, dtype=np.float64).reshape(-1, self.ACTION_DIM)
         if len(history) > max_step_n:
             raise ValueError(f"{len(history)} history actions exceed the {self.suite} budget of {max_step_n} steps")
 
         try:
-            observation = self._open_scene()
+            observation = None
+            if snapshot is not None:
+                try:
+                    observation = self._restore(snapshot, len(history))
+                except Exception:  # the replay below gives the episode as well: a snapshot is never required
+                    logger.warning("LiberoEnv: a snapshot did not restore, the episode replayed", exc_info=True)
+            is_restored = observation is not None
+            if not is_restored:
+                observation = self._open_scene()
 
-            for native_action in history:  # as executed: no discretization of the gripper (0 holds it)
-                observation = self._step(native_action)
+                for native_action in history:  # as executed: no discretization of the gripper (0 holds it)
+                    observation = self._step(native_action)
 
             actions: list[list[float]] = []
             rewards: list[float] = []
@@ -166,8 +271,12 @@ class LiberoEnv(StatelessEnv):
                     str(self._benchmark().get_task(self.task_id).language),
                 ),
             }
+            # the scene as the episode goes on from it, before its frames are rendered: a render moves the camera
+            # observables, which a replay never renders before its end
+            result["snapshot"] = None if done else self._snapshot(len(history) + len(actions))
             if not done:
-                if len(history) or actions:  # the reset rendered its last step, the replay and the action nothing
+                # the reset rendered its last step; a replay, a restore and the action nothing
+                if len(history) or actions or is_restored:
                     observation = self.scene.env._get_observations(force_update=True)
 
                 # each camera's RGB frame, rotated 180 degrees
@@ -179,8 +288,13 @@ class LiberoEnv(StatelessEnv):
                     )
                     for camera in self.CAMERAS
                 ]
+        except BaseException:
+            self._close_scene()  # a call that failed leaves no scene to go on from
+            raise
         finally:
-            self._close_scene()  # drop the EGL renderer and the MuJoCo scene: idle episodes hold no memory
+            # the scene stays, warm for the task's next call, held by the class alone: an episode's env (the process
+            # keeps one per episode's env args) holds none between calls
+            self.scene = None
 
         return result
 
@@ -204,6 +318,53 @@ class LiberoEnv(StatelessEnv):
 
         return OffScreenRenderEnv
 
+    def _restore(self, snapshot: bytes, history_n: int) -> dict[str, np.ndarray]:
+        """Puts the episode's scene in the state of ``snapshot`` and returns robosuite's observation of it."""
+        # the snapshot is the state after history_n native actions, restored into the process's warm scene of the task
+        # (built first if there is none); the observation's proprioception is current, its frames stale; a snapshot not
+        # of this episode is a ValueError
+        import mujoco
+
+        state = SnapshotCodec.decode(pickle.loads(snapshot))
+        env_args = self._env_args()
+        if state["version"] != self.SNAPSHOT_VERSION or state["env_args"] != env_args or state["step_n"] != history_n:
+            raise ValueError(
+                f"a snapshot of {state['env_args']} after {state['step_n']} steps (version {state['version']}), not of "
+                f"{env_args} after {history_n}"
+            )
+        cls = type(self)
+        if cls._warm_scene is None or cls._warm_key != self.affinity_key(env_args):
+            self._open_scene()  # the task's scene: the snapshot sets the whole state, whatever trial it was built for
+        self.scene = cls._warm_scene
+
+        # MuJoCo's state before the snapshot's last physics step, then that step again: the integration state and every
+        # derived quantity come out as the snapshot's scene had them after it
+        env = self.scene.env
+        sim = env.sim
+        spec = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+        mujoco.mj_setState(sim.model._model, sim.data._data, state["pre_step_state"], spec)
+        sim.step()
+
+        # the Python-side state, the decoded objects themselves: nothing else refers to them
+        robot = env.robots[0]
+        for name, value in state["env"].items():
+            setattr(env, name, value)
+        env._obs_cache.clear()
+        env._obs_cache.update(state["obs_cache"])
+        for name, attrs in state["observables"].items():
+            for attr, value in attrs.items():
+                setattr(env._observables[name], attr, value)
+        for name, value in state["robot"].items():
+            setattr(robot, name, value)
+        for name, attrs in state["robot_buffers"].items():
+            vars(getattr(robot, name)).update(attrs)
+        for name, value in state["controller"].items():
+            setattr(robot.controller, name, value)
+        for name, value in state["gripper"].items():
+            setattr(robot.gripper, name, value)
+
+        return env._get_observations()
+
     def _open_scene(self) -> dict[str, np.ndarray]:
         """A fresh ``OffScreenRenderEnv`` for the episode's task, reset to its trial's initial state and stabilized: the
         last stabilization step's observation, rendered."""
@@ -221,6 +382,9 @@ class LiberoEnv(StatelessEnv):
         self.scene.seed(self.SEED)
         self.scene.reset()
         self.scene.set_init_state(init_state)
+        self._hook_steps()
+        cls = type(self)
+        cls._warm_scene, cls._warm_key = self.scene, self.affinity_key(self._env_args())
 
         # the last stabilization step is rendered: its observation is the episode's first
         for _ in range(self.STABILIZATION_STEP_N - 1):
@@ -247,6 +411,28 @@ class LiberoEnv(StatelessEnv):
         finally:
             torch.load = torch_load
 
+    def _env_args(self) -> dict[str, Any]:
+        """Returns the episode's env args."""
+        return {"suite": self.suite, "task_id": self.task_id, "trial_id": self.trial_id}
+
+    def _hook_steps(self) -> None:
+        """Has the scene's sim keep MuJoCo's integration state from just before each physics step."""
+        # a snapshot holds that state: restoring it then stepping once leaves every derived quantity as the saved scene
+        # had it
+        import mujoco
+
+        cls = type(self)
+        sim = self.scene.sim
+        spec = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+        cls._pre_step_state = np.empty(mujoco.mj_stateSize(sim.model._model, spec))
+        pre_step_state, sim_step = cls._pre_step_state, sim.step
+
+        def hooked_step(with_udd: bool = True) -> None:
+            mujoco.mj_getState(sim.model._model, sim.data._data, pre_step_state, spec)
+            sim_step(with_udd)
+
+        sim.step = hooked_step
+
     def _step(self, native_action: np.ndarray) -> dict[str, np.ndarray]:
         """One native action without rendering; the observation's proprioception is current, its frames are not."""
         with self._no_render():
@@ -254,10 +440,44 @@ class LiberoEnv(StatelessEnv):
 
         return observation
 
+    def _snapshot(self, step_n: int) -> bytes:
+        """The scene's whole state as bytes, after ``step_n`` native actions of the episode."""
+        # MuJoCo's integration state before the last physics step and the Python-side state of robosuite's env: its
+        # observables (the cameras' aside), its robot, the robot's controller and its gripper
+        env = self.scene.env
+        robot = env.robots[0]
+        # the observables in their own order, so that equal states give equal bytes whatever process saves them
+        observable_names = [
+            name for name, observable in env._observables.items() if observable.modality != self.IMAGE_MODALITY
+        ]
+        state = {
+            "version": self.SNAPSHOT_VERSION,
+            "env_args": {"suite": self.suite, "task_id": self.task_id, "trial_id": self.trial_id},
+            "step_n": step_n,
+            "pre_step_state": type(self)._pre_step_state.copy(),
+            "env": {name: copy.deepcopy(getattr(env, name)) for name in self.ENV_STATE},
+            "obs_cache": {
+                name: copy.deepcopy(env._obs_cache[name]) for name in observable_names if name in env._obs_cache
+            },
+            "observables": {
+                name: {attr: copy.deepcopy(getattr(env._observables[name], attr)) for attr in self.OBSERVABLE_STATE}
+                for name in observable_names
+            },
+            "robot": {name: copy.deepcopy(getattr(robot, name)) for name in self.ROBOT_STATE},
+            "robot_buffers": {name: copy.deepcopy(vars(getattr(robot, name))) for name in self.ROBOT_BUFFERS},
+            "controller": {name: copy.deepcopy(getattr(robot.controller, name)) for name in self.CONTROLLER_STATE},
+            "gripper": {name: copy.deepcopy(getattr(robot.gripper, name)) for name in self.GRIPPER_STATE},
+        }
+
+        return pickle.dumps(SnapshotCodec.encode(state), protocol=pickle.HIGHEST_PROTOCOL)
+
     def _close_scene(self) -> None:
-        if self.scene is not None:
-            self.scene.close()
-            self.scene = None
+        """Drops the process's warm scene (its EGL renderer and MuJoCo scene), which this env may be using."""
+        cls = type(self)
+        if cls._warm_scene is not None:
+            cls._warm_scene.close()
+        cls._warm_scene = cls._warm_key = cls._pre_step_state = None
+        self.scene = None
 
     @contextmanager
     def _no_render(self):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import pickle
 from abc import ABC, abstractmethod
 from typing import Any
@@ -32,6 +33,21 @@ class BaseClient(ABC):
     async def close(self, uid: str) -> None:
         """Ends the episode ``uid``."""
 
+    async def _acquire(self, key: Any = None) -> Any:
+        """Returns a server of the pool (warm on ``key`` if a free one is), waiting for one."""
+        acquisition = asyncio.ensure_future(self.server_pool.acquire.remote(key))
+        try:
+            return await asyncio.shield(acquisition)
+        except asyncio.CancelledError:
+            # Ray goes on with an acquire whose caller was cancelled: the server it hands over goes back to the pool
+            acquisition.add_done_callback(self._release_unclaimed)
+            raise
+
+    def _release_unclaimed(self, acquisition: asyncio.Future) -> None:
+        """Releases the server of an acquire whose caller was cancelled."""
+        if not acquisition.cancelled() and acquisition.exception() is None:
+            self.server_pool.release.remote(acquisition.result())
+
     @staticmethod
     def _result(reply: bytes) -> EnvResult:
         result = pickle.loads(reply)  # as the process pickled it: the server passes it on unread
@@ -47,20 +63,25 @@ class StatelessClient(BaseClient):
 
     def __init__(self, env_class: type[StatelessEnv]) -> None:
         super().__init__(env_class)
+        self.env_class = env_class  # its snapshots and its affinity key
         # what each open episode's calls replay: its env args and the native actions it executed so far
         self.replay_by_uid: dict[str, tuple[dict[str, Any], list[Any]]] = {}
+        # an open episode's snapshot as its last call left it (env classes with SNAPSHOTS): its next call restores it
+        # instead of replaying; dropped once the episode is done or closed
+        self.snapshot_by_uid: dict[str, bytes] = {}
 
     async def open(self, uid: str, env_args: dict[str, Any]) -> EnvResult:
         """Returns the initial observation of the episode ``uid`` of ``env_args``."""
         self.replay_by_uid[uid] = env_args, []
+        self.snapshot_by_uid.pop(uid, None)
 
-        return await self._rollout(env_args, [], None)
+        return await self._rollout(uid, env_args, [], None)
 
     async def step(self, uid: str, action: Any) -> EnvResult:
         """Carries out ``action`` in the episode ``uid`` after a replay of its native actions so far and returns the
         result."""
         env_args, actions = self.replay_by_uid[uid]
-        result = await self._rollout(env_args, actions, action)
+        result = await self._rollout(uid, env_args, actions, action)
         actions.extend(result["actions"])
 
         return result
@@ -68,22 +89,35 @@ class StatelessClient(BaseClient):
     async def close(self, uid: str) -> None:
         """Forgets the episode ``uid``; no server keeps anything of it."""
         self.replay_by_uid.pop(uid, None)  # (none when it never opened)
+        self.snapshot_by_uid.pop(uid, None)
 
-    async def _rollout(self, env_args: dict[str, Any], history: list[Any], action: Any) -> EnvResult:
-        """Acquires a server (waiting for one), has it replay ``history`` in an episode of ``env_args`` and carry out
-        ``action``, releases it and returns the result."""
+    async def _rollout(self, uid: str, env_args: dict[str, Any], history: list[Any], action: Any) -> EnvResult:
+        """Has a server carry out ``action`` in the episode ``uid`` and returns the result."""
+        # the server is acquired (waiting for one; warm on the episode's affinity key if a free one is) and released;
+        # it starts from the episode's snapshot, else replays history; the result's snapshot is kept for the next call
         request = {"env_args": env_args, "history": history, "action": action}
+        if self.env_class.SNAPSHOTS:
+            request["snapshot"] = self.snapshot_by_uid.get(uid)
+        key = self.env_class.affinity_key(env_args)
         while True:
-            server = await self.server_pool.acquire.remote()
+            server = await self._acquire(key)
+            warm_key = None  # what the server's process is warm on once the call is over: the key, if it succeeded
             try:
-                return self._result(await server.rollout.remote(request))
+                result = self._result(await server.rollout.remote(request))
+                warm_key = key
+                snapshot = result.pop("snapshot", None)  # the episode's own: never in its results or logs
+                if snapshot is None:  # the episode is done, or its env takes no snapshots
+                    self.snapshot_by_uid.pop(uid, None)
+                else:
+                    self.snapshot_by_uid[uid] = snapshot
+                return result
             except ActorDiedError:  # gone for good: it stays out of the pool, and the call goes to another server
                 server = None
             except ActorUnavailableError:  # Ray is starting it again: the call goes to another server
                 pass
             finally:
                 if server is not None:  # free again, or once Ray started it again
-                    await self.server_pool.release.remote(server)
+                    await self.server_pool.release.remote(server, warm_key)
 
 
 class StatefulClient(BaseClient):
@@ -98,7 +132,7 @@ class StatefulClient(BaseClient):
         """Acquires a server for the episode ``uid`` of ``env_args`` (waiting for one) and returns the episode's initial
         observation."""
         while True:
-            server = await self.server_pool.acquire.remote()
+            server = await self._acquire()
             self.server_by_uid[uid] = server  # the episode's close releases it, whatever the open's outcome
             try:
                 return self._result(await server.open.remote(uid, env_args))

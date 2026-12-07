@@ -8,3 +8,6 @@ tools:
       env_class: pear.envs.libero.env.LiberoEnv  # the family: its facts and its simulator
       # its servers: one per slot the rollout machines offer as libero (scripts/start_ray_node.sh)
       log_dir: ${oc.env:PEAR_LOG_DIR}            # the servers' logs and the tool's call log (the recipe: $RUN/sim)
+      # a simulator process past this many GB resident is started anew between two calls (each call's scene leaves
+      # some memory behind); null: never
+      max_process_rss_gb: ${oc.env:PEAR_SIM_MAX_PROCESS_RSS_GB,null}
