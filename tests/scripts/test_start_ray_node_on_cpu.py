@@ -35,8 +35,9 @@ class NodeStart:
             path.write_text(text)
             path.chmod(0o755)
 
-    def run(self, role: str, **variables: str) -> list[str]:
-        """Starts the head of a cluster as a machine of ``role`` and returns the arguments ray got."""
+    def run(self, role: str, head_address: str = "", **variables: str) -> list[str]:
+        """Starts a machine of ``role``, the head of a cluster or, given ``head_address``, one that joins it, and returns
+        the arguments ray got."""
         environment = {
             "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
             "WORK_DIR": str(self.directory / "work"),
@@ -47,7 +48,7 @@ class NodeStart:
         }
 
         subprocess.run(
-            ["bash", str(REPO / "scripts/start_ray_node.sh"), role],
+            ["bash", str(REPO / "scripts/start_ray_node.sh"), role, head_address],
             env=environment,
             umask=CALLER_UMASK,
             check=True,
@@ -114,3 +115,25 @@ def test_a_cpu_machine_offers_its_libero_slots_on_the_ray_of_a_run_on_tinker_and
     assert json.loads(resources.removeprefix("--resources=")) == {"libero": 48}
     assert "--num-gpus=0" in arguments and "--num-cpus=144" in arguments
     assert "--head" in arguments
+
+
+def test_a_robolab_machine_without_verl_s_environment_starts_the_ray_of_a_run_on_tinker(node_start):
+    # what a RoboLab machine checks for: its simulator's python, the local copy's aliases and the host's libraries
+    runtime = node_start.directory / "work" / "robolab_runtime"
+    for path in (runtime / "omni_config" / "omniverse.toml", node_start.directory / "robolab_python"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (runtime / "host" / "lib").mkdir(parents=True)
+    (node_start.directory / "env").rename(node_start.directory / "tinker_env")
+
+    arguments = node_start.run(
+        "robolab",
+        "192.0.2.1:6379",
+        VERL_ENV=str(node_start.directory / "no_verl_env"),
+        TINKER_ENV=str(node_start.directory / "tinker_env"),
+        ROBOLAB_PYTHON=str(node_start.directory / "robolab_python"),
+    )
+
+    [resources] = [argument for argument in arguments if argument.startswith("--resources=")]
+    assert json.loads(resources.removeprefix("--resources=")) == {"robolab": GPU_N}
+    assert "--address=192.0.2.1:6379" in arguments and "--num-cpus=0" in arguments

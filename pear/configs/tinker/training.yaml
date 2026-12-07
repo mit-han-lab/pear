@@ -21,6 +21,10 @@ algorithm:
   # how the batch's response tokens weigh: token-mean, each token the same, so a trajectory by its tokens;
   # seq-mean-token-mean, each trajectory the same, the run's choice
   loss_agg_mode: seq-mean-token-mean
+  # the advantage: grpo, or grpo_length_penalty (verl's patch 0054): a success's reward shaped by
+  # max(1, L / L_min) ** -length_penalty_coeff, L its generated tokens and L_min the group's shortest success's
+  adv_estimator: grpo
+  length_penalty_coeff: null  # finite and >= 0 under grpo_length_penalty
 
 # Tinker's AdamW, one step per update
 optim:
@@ -41,6 +45,10 @@ trainer:
   # the longest a run may go without an update before it ends (NoProgress): more than algorithm.max_sample_age_s, so
   # that a batch can fill within the age limit at least once; null: no limit
   max_update_interval_s: 172800  # 48 hours
+  # where a step's metrics go besides metrics.jsonl: console, file, tensorboard (run_dir/tensorboard), wandb
+  logger: ["console", "file"]
+  project_name: pear  # wandb's project
+  experiment_name: null  # wandb's run name and tensorboard's; null: the run directory's name
 
 # sampling never stops: rollout.max_inflight_sessions // rollout.n groups sample at once, a slot freed as soon as its
 # group ends, every turn of a group on the weights of the update it was issued on

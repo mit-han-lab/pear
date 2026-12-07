@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import logging
 import signal
 import time
 import weakref
@@ -9,8 +10,10 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from fake_sampling import BAD_REQUEST
+from pear.monitor.driver_log import DriverLog
 from pear.tinker.async_trainer import AsyncTrainer, GroupBuffer, _Slot
 from pear.tinker.exceptions import SamplingSessionRefused, SamplingWorkerLost
+from pear.tinker.metrics_logger import MetricsLogger
 from pear.tinker.rollout import SamplingWeights
 from pear.tinker.run import TinkerRun
 from pear.tinker.sampling_workers import SamplingWorkersBroken
@@ -51,9 +54,14 @@ def config(tmp_path) -> DictConfig:
                 "filter_groups": True,
                 "max_sample_age_s": 12 * 3600,
                 "loss_agg_mode": "token-mean",
+                "adv_estimator": "grpo",
+                "length_penalty_coeff": None,
             },
             "optim": {"learning_rate": 2e-5},
             "trainer": {
+                "logger": ["console", "file"],
+                "project_name": "pear",
+                "experiment_name": None,
                 "total_training_steps": 2,
                 "keep_every": 0,
                 "keep_early_every": 0,
@@ -80,6 +88,7 @@ class Run:
         self.staleness: list[list[int]] = []  # each update's groups' staleness, as the trainer gave it
         self.episodes_at_update: list[int] = []  # the groups started by the time of each update
         self.trainer = AsyncTrainer(config)
+        self.trainer.metrics_logger = MetricsLogger(config, self.trainer.run_dir)  # as _play opens it
         monkeypatch.setattr(ReinforceUpdate, "apply", self.apply)
 
     async def apply(self, training_client: RecordingTrainingClient, groups: list, staleness: list) -> dict:
@@ -129,10 +138,10 @@ def test_a_step_s_metrics_have_each_task_s_groups_kept_groups_and_success(config
     assert metrics["rollout/by_task"] == {"push/task_0": {"groups": 4, "kept": 2, "success": pytest.approx(2 / 8)}}
 
 
-def test_a_publish_retires_the_versions_no_group_under_way_samples_on(monkeypatch):
+def test_a_publish_retires_the_versions_no_group_under_way_samples_on(config, monkeypatch):
     retired = []
     monkeypatch.setattr(SamplingWeights, "retire", lambda weights, oldest: retired.append(oldest))
-    buffer = GroupBuffer(None, None, None, 0, None, None, None)
+    buffer = GroupBuffer(None, None, config.algorithm, 0, None, None, None, {})
     episode = ScheduledEpisode("an.Env", {}, "source")
 
     buffer.publish("weights-0", 0)  # the first: nothing to retire
@@ -149,7 +158,7 @@ def test_a_publish_retires_the_versions_no_group_under_way_samples_on(monkeypatc
 
 def test_a_group_samples_on_the_version_it_was_issued_on_though_one_was_published_before_it_ran(config):
     rollout = ScriptedRollout([(MIXED, 0)])
-    buffer = GroupBuffer(rollout, AsyncTrainer(config).schedule, config.algorithm, 1, None, None, None)
+    buffer = GroupBuffer(rollout, AsyncTrainer(config).schedule, config.algorithm, 1, None, None, None, {})
 
     async def scenario() -> None:
         buffer.publish("weights-0", 0)
@@ -276,7 +285,7 @@ class BufferRig:
     @classmethod
     def of(cls, config, rollout, max_staleness=4, max_waiting=None) -> GroupBuffer:
         """A buffer of SLOT_N slots on a Schedule's episodes."""
-        return GroupBuffer(rollout, Schedule(), config.algorithm, cls.SLOT_N, max_staleness, max_waiting, None)
+        return GroupBuffer(rollout, Schedule(), config.algorithm, cls.SLOT_N, max_staleness, max_waiting, None, {})
 
     @classmethod
     async def settle(cls, ticks: int = SETTLE_TICKS) -> None:
@@ -863,3 +872,55 @@ class TestTermination:
 
         assert is_cancelled and limits == [TinkerRun.TERMINATE_CLOSE_S]
         assert len(run.rollout.cancelled_indices) == 4  # every slot's group cancelled
+
+
+def test_a_step_logs_the_progress_panel_s_phases_and_the_buffer_s_groups_as_it_waits(config, monkeypatch):
+    config.trainer.total_training_steps = 1
+    run = Run(config, monkeypatch, [(MIXED, 2 * TICK)] * 2 + [(MIXED, NEVER)] * 8)
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    driver_logger = logging.getLogger("pear.tinker.async_trainer")
+    driver_logger.addHandler(handler)
+
+    try:
+        run.play()
+    finally:
+        driver_logger.removeHandler(handler)
+
+    lines = [
+        record.getMessage()
+        for record in records
+        if record.getMessage().startswith(("phase ", "pending: ")) and record.levelno == logging.WARNING
+    ]
+    # the four slots' groups under way as the trainer waits, once: the next poll is a minute away
+    phases = [DriverLog.PHASE_FORMAT % name for name in (DriverLog.UPDATE_PHASE, DriverLog.SAVE_PHASE)]
+    assert lines == [DriverLog.PHASE_FORMAT % DriverLog.GEN_PHASE, DriverLog.POLL_FORMAT % (0, 4, 0), *phases]
+
+
+@pytest.mark.parametrize("level", ["INFO", "WARNING"])
+def test_the_progress_panel_reads_the_trainer_s_own_lines(config, monkeypatch, tmp_path, level):
+    config.trainer.total_training_steps = 1
+    run = Run(config, monkeypatch, [(MIXED, 2 * TICK)] * 2 + [(MIXED, NEVER)] * 8)
+    log_path = tmp_path / "train.log"
+    driver_logger = logging.getLogger("pear.tinker.async_trainer")
+    handler = logging.FileHandler(log_path)
+    handler.setFormatter(driver_logger.handlers[0].formatter)  # the line get_logger's own handler writes
+    driver_logger.addHandler(handler)
+    # the driver's logger as PEAR_LOGGING_LEVEL sets it (get_logger reads the variable once, as the module loads);
+    # setLevel, not the attribute: it clears the logger's cache of which levels are enabled
+    module_level = driver_logger.level
+    driver_logger.setLevel(level)
+    launch_time = time.time() - 1  # the log's stamps are to the second
+
+    try:
+        run.play()
+    finally:
+        driver_logger.removeHandler(handler)
+        handler.close()
+        driver_logger.setLevel(module_level)
+
+    state = DriverLog.read(str(log_path), batch_groups=2, launch_time=launch_time)
+    # the batch taken after the poll that saw the four slots' groups under way, none of them finished yet
+    assert state.phase == DriverLog.SAVE_PHASE and state.is_training
+    assert (state.available_group_n, state.inflight_group_n) == (0, 4)

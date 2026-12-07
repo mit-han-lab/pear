@@ -43,10 +43,18 @@ The Apps cap the sessions in flight: `SIM_NNODES` x GPUs per node x Apps per GPU
 
 The records and the summary land in `$RUN/val_dumps/eval_<step>.jsonl` and `$RUN/val_dumps/eval_<step>_summary.json`.
 
-A model on Tinker evaluates on LIBERO with [`tinker/eval_libero.sh`](tinker/eval_libero.sh), on CPU machines. It
-takes the same variables as the training's ([Inkling 2 Mini on Tinker](../models/inkling_2_mini_pear/train/README.md)),
-and `MODEL_FILE` names the model's file of `examples/models` (Inkling 2 Mini's by default; Inkling 2 Small's is
-`inkling_2_small_pear/inkling_2_small.sh`).
+A model on Tinker evaluates with the recipes of [`tinker/`](tinker), on CPU machines and, for RoboDojo and RoboLab,
+the simulator nodes. They take the same variables as the training's
+([Inkling 2 Mini on Tinker](../models/inkling_2_mini_pear/train/README.md)), and `MODEL_FILE` names the model's file
+of `examples/models` (Inkling 2 Mini's by default; Inkling 2 Small's is `inkling_2_small_pear/inkling_2_small.sh`):
+
+| Benchmark | Recipe |
+| --- | --- |
+| LIBERO | [`tinker/eval_libero.sh`](tinker/eval_libero.sh) |
+| LIBERO-Plus | [`tinker/eval_libero_plus.sh`](tinker/eval_libero_plus.sh) |
+| LIBERO-Pro | [`tinker/eval_libero_pro.sh`](tinker/eval_libero_pro.sh) |
+| RoboDojo's general_pickup and align_blocks | [`tinker/eval_robodojo.sh`](tinker/eval_robodojo.sh) |
+| RoboLab-120 | [`tinker/eval_robolab.sh`](tinker/eval_robolab.sh) |
 
 ## General Benchmarks
 

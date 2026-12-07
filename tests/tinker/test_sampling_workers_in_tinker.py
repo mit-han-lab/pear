@@ -27,6 +27,7 @@ from fake_sampling import (
 )
 from pear.tinker.async_trainer import AsyncTrainer
 from pear.tinker.exceptions import GroupFailures, SamplingRequestFailed, SamplingSessionRefused, SamplingWorkerLost
+from pear.tinker.metrics_logger import MetricsLogger
 from pear.tinker.rollout import SamplingWeights
 from pear.tinker.sampling_workers import (
     PipeMessages,
@@ -777,8 +778,16 @@ def config(tmp_path) -> DictConfig:
                 "sampling_worker_send_mb": Rig.SEND_MB,
                 "sampler_weights_ttl_seconds": 3600,
             },
-            "algorithm": {"filter_groups": True, "max_sample_age_s": 12 * 3600},
+            "algorithm": {
+                "filter_groups": True,
+                "max_sample_age_s": 12 * 3600,
+                "adv_estimator": "grpo",
+                "length_penalty_coeff": None,
+            },
             "trainer": {
+                "logger": ["console", "file"],
+                "project_name": "pear",
+                "experiment_name": None,
                 "total_training_steps": 2,
                 "keep_every": 0,
                 "keep_early_every": 0,
@@ -806,6 +815,9 @@ class WorkerRollout:
         self.versions: dict[str, list[list[int]]] = {}  # by group uid, the weights' version each turn sampled on
         self.lanes: list[int] = []  # by group index, its lane (its worker)
         self.failures: dict[int, Exception] = {}  # by group index, what the groups that failed raised
+
+    def group_caps(self) -> dict[str, int]:
+        return {}  # no family capped
 
     async def group(self, sampling, env_class, env_args, data_source, step, usage=None):
         index = len(self.episodes)
@@ -854,6 +866,7 @@ class WorkerRun:
         self.service_client = RecordingServiceClient()
         self.rollout = WorkerRollout(script, signal_lane)
         self.trainer = AsyncTrainer(config)
+        self.trainer.metrics_logger = MetricsLogger(config, self.trainer.run_dir)  # as _play opens it
         self.updates: list[list] = []  # each update's groups
         self.pids: list[int] = []
         self.close_s = 0.0

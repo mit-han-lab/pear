@@ -15,7 +15,7 @@ on:
       - "pear/agent_loop/trajectory.py"
       - "pear/envs/conversation.py"
       - "pear/envs/system_prompt.md"
-      - "pear/monitor/progress_tracker.py"
+      - "pear/monitor/**"
       - "pear/sim/**"
       - "pear/configs/tinker/**"
       - "pear/utils/**"
@@ -28,6 +28,7 @@ on:
       - "scripts/install/download.sh"
       - "scripts/install/versions.env"
       - "scripts/install/tinker/**"
+      - "scripts/gpus_per_node.sh"
       - "pyproject.toml"
       - ".github/workflows/tinker.yml"
 

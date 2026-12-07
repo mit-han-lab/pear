@@ -24,7 +24,7 @@ from pear.tinker.context import TokenContext
 from pear.tinker.sampling_workers import SamplingWorkers
 from pear.utils.logging_utils import get_logger
 
-logger = get_logger(__name__)
+logger = get_logger(__name__, default_level="INFO")  # the run's session caps belong to its log
 
 
 @dataclass
@@ -301,18 +301,38 @@ class Rollout:
     def __init__(self, config: DictConfig, renderer: Renderer) -> None:
         self.config = config
         self.renderer = renderer
-        tool_configs = EnvironmentConversation.configs(config.rollout.tool_config_path)
+        self.tool_configs = EnvironmentConversation.configs(config.rollout.tool_config_path)
         # a server pool for the env class of each tool, started before the conversations, whose clients find the pools
         # by name, and held for the run: Ray ends an actor nobody holds a handle of
         self.server_pools = [
             ServerPool.start(pkgutil.resolve_name(tool_config["env_class"]), tool_config)
-            for tool_config in tool_configs
+            for tool_config in self.tool_configs
         ]
         # by env class, as an episode file names its family
         self.conversations = {
-            tool_config["env_class"]: EnvironmentConversation(tool_config) for tool_config in tool_configs
+            tool_config["env_class"]: EnvironmentConversation(tool_config) for tool_config in self.tool_configs
         }
         self.session_slots = asyncio.Semaphore(config.rollout.max_inflight_sessions)
+
+    def session_caps(self) -> dict[str, int]:
+        """The session cap of every family of the run that sets one (BaseEnv.session_cap), by its env class."""
+        session_caps = {
+            tool_config["env_class"]: pkgutil.resolve_name(tool_config["env_class"]).session_cap(tool_config)
+            for tool_config in self.tool_configs
+        }
+        session_caps = {env_class: cap for env_class, cap in session_caps.items() if cap is not None}
+        logger.info("Session caps by tool: %s", session_caps)
+        # a group's rollout.n sessions start together: a cap under them would never start one
+        rollout_n = self.config.rollout.n
+        for env_class, cap in session_caps.items():
+            if cap < rollout_n:
+                raise ValueError(f"the session cap {cap} of {env_class} is under rollout.n={rollout_n}: no group fits")
+
+        return session_caps
+
+    def group_caps(self) -> dict[str, int]:
+        """The groups of every capped family that may run at once, by its env class: its session cap over rollout.n."""
+        return {env_class: cap // self.config.rollout.n for env_class, cap in self.session_caps().items()}
 
     async def group(
         self,

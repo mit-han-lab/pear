@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Evaluates a model on Tinker (pear/tinker/evaluation.py; MODEL_FILE, Inkling 2 Mini by default) on LIBERO's four suites
-# (libero_all, 2000 episodes): every episode once on the model's weights, each finished trajectory recorded. Records and
-# a summary land in RUN/val_dumps/eval_<EVAL_STEP>{.jsonl,_summary.json}, the driver's log in RUN/train.log. Run it on
-# the Ray head of a cluster of CPU machines started with scripts/start_ray_node.sh cpu, with the service's credentials
-# (tinker auth login, or TINKER_API_KEY). Extra arguments are Hydra overrides:
+# (libero_all, 2000 episodes): every episode once on the model's weights, each finished trajectory recorded, the
+# progress panel beside it (RUN/progress.log). Records and a summary land in
+# RUN/val_dumps/eval_<EVAL_STEP>{.jsonl,_summary.json}, the driver's log in RUN/train.log. Run it on the Ray head of a
+# cluster of CPU machines started with scripts/start_ray_node.sh cpu, with the service's credentials (tinker auth login,
+# or TINKER_API_KEY). Extra arguments are Hydra overrides:
 #   WORK_DIR=<work dir> EVAL_STEP=<an integer, the checkpoint's step> RUN=<run dir> \
 #     bash examples/eval/tinker/eval_libero.sh
 set -euo pipefail
@@ -94,6 +95,17 @@ mkdir -p "$RUN"
 export RAY_ADDRESS=${RAY_ADDRESS:-auto}
 export PEAR_LOG_DIR
 export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT${PYTHONPATH:+:$PYTHONPATH}
+# next to the driver, the progress panel's non-interactive mode: a line per refresh into RUN/progress.log, the numbers
+# in RUN/progress.json
+"$TINKER_ENV/bin/python" -m pear.monitor.progress_panel \
+  --target "$N" \
+  --group "$N" \
+  --run "$RUN" \
+  --json \
+  >> "$RUN/progress.log" 2>&1 &
+PROGRESS_PID=$!
+# it may have ended already
+trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
 # appended: a run that is started again keeps one log; the log outlives a SIGTERM (a preemption) until the run's own
 # quick end closes it
 "$TINKER_ENV/bin/python" -m pear.tinker.evaluation \

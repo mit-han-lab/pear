@@ -12,7 +12,9 @@ from typing import Any
 import tinker
 from omegaconf import DictConfig, OmegaConf
 
+from pear.monitor.driver_log import DriverLog
 from pear.tinker.exceptions import RunEnding
+from pear.tinker.metrics_logger import MetricsLogger
 from pear.tinker.rollout import TokenUsage, TrajectoryRecord
 from pear.tinker.run import TinkerRun
 from pear.tinker.sampling_workers import SamplingWorkers
@@ -31,7 +33,7 @@ class Trainer(TinkerRun):
     STATE_FILE_NAME = "state.json"  # where the run is: its step, its schedule and the checkpoint to resume from
     KEPT_FILE_NAME = "kept.jsonl"  # the checkpoints the run keeps, a line each
     KEPT_NAME_PREFIX = "keep_step_"  # a checkpoint that stays: keep_step_<step>, a name apart from the rolling pair's
-    METRICS_FILE_NAME = "metrics.jsonl"  # a line per step, under the run directory
+    METRICS_FILE_NAME = DriverLog.RUN_METRICS_NAME  # a line per step, under the run directory
     RUSAGE_BYTES_PER_UNIT = 1024  # getrusage's ru_maxrss counts KiB on Linux
     # two checkpoints written in turn: the one before the latest is whole while the latest is being written
     ROLLING_CHECKPOINT_N = 2
@@ -47,6 +49,9 @@ class Trainer(TinkerRun):
         self.checkpoint_session_id: str | None = None  # a resumed run's: the session its checkpoint was written in
         self.rest_client: Any = None  # the service's checkpoint listing: the sizes of the checkpoints that stay
         self.kept_metrics: dict[str, float] = {}  # the step's checkpoint that stays, for its metrics
+        self.metrics_logger: MetricsLogger | None = (
+            None  # trainer.logger's backends of a step's metrics, while it plays
+        )
         # the loss reads the sampled sequences' records on the service: no group older than this is trained on
         self.max_sample_age_s = config.algorithm.max_sample_age_s
         if self.max_sample_age_s is not None and not self.max_sample_age_s > 0:
@@ -250,7 +255,7 @@ class Trainer(TinkerRun):
         await self._keep(training_client, name, state)
 
     def _record(self, metrics: dict[str, Any]) -> None:
-        """Appends a step's metrics to the run's metrics file and its log."""
+        """Appends a step's metrics to the run's metrics file and sends them to trainer.logger's backends."""
         metrics["step"] = self.step
         metrics.update(self.kept_metrics)
         self.kept_metrics = {}
@@ -259,7 +264,18 @@ class Trainer(TinkerRun):
         max_rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * self.RUSAGE_BYTES_PER_UNIT
         metrics["process/max_rss_gb"] = max_rss_bytes / BYTES_PER_GB
         append_line(self.run_dir / self.METRICS_FILE_NAME, json.dumps(metrics))
-        logger.info("STEP %s", metrics)
+        self.metrics_logger.log(metrics, self.step)
+
+    async def _play(self) -> None:
+        """Plays the run as every run on Tinker, its metrics' backends opened first and closed however it ends."""
+        # opened once the run's SIGTERM handler and exit limit are in place, so that every end closes them
+        self.metrics_logger = MetricsLogger(self.config, self.run_dir)
+        exit_code = 1  # wandb marks a run that did not succeed failed
+        try:
+            await super()._play()
+            exit_code = 0
+        finally:
+            self.metrics_logger.close(exit_code)
 
     @staticmethod
     def _rollout_metrics(

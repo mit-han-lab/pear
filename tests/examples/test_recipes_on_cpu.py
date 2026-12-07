@@ -12,6 +12,7 @@ from waiting import Waiting
 
 # the general evaluation serves and scores with other programs: it is not one of the family recipes
 EVALUATION_RECIPES = sorted(set((REPO / "examples/eval").glob("eval_*.sh")) - {REPO / "examples/eval/eval_general.sh"})
+TINKER_EVALUATION_RECIPES = sorted((REPO / "examples/eval/tinker").glob("eval_*.sh"))  # of a model on Tinker
 SERVER_GPUS = sorted(path.stem for path in (SERVER_RECIPE_DIR / "gpu").glob("*.yaml"))  # GPUs with engine arguments
 SERVER_KERNELS = "pear.models.qwen3_5.deploy.deploy_kernels.Qwen3_5DeployKernels"  # the family's deploy kernels
 # stand-ins on a machine without GPUs. For the general evaluation's serve: four GPUs, a training environment's Python
@@ -57,17 +58,18 @@ def stand_ins(tmp_path):
         stand_in.chmod(0o755)
 
 
-def test_the_evaluation_recipes_differ_in_their_settings_and_their_family_alone():
+@pytest.mark.parametrize("recipes", [EVALUATION_RECIPES, TINKER_EVALUATION_RECIPES], ids=["verl", "tinker"])
+def test_the_evaluation_recipes_differ_in_their_settings_and_their_family_alone(recipes):
     # below the user-adjustable settings and outside the family's own section, the recipes are one text
     shared_texts = set()
-    for recipe in EVALUATION_RECIPES:
+    for recipe in recipes:
         settings, _, body = recipe.read_text().partition("# ---- end user-adjustable ----\n")
         gpu_settings, _, family_and_rest = body.partition("# ---- environment family ----\n")
         family, _, launch = family_and_rest.partition("# ---- derived ----\n")
         assert settings and gpu_settings and family and launch, recipe.name
         shared_texts.add(gpu_settings + launch)
 
-    assert len(EVALUATION_RECIPES) > 1
+    assert len(recipes) > 1
     assert len(shared_texts) == 1
 
 

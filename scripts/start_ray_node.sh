@@ -24,7 +24,7 @@ cd "$ROOT"
 # ---- user-adjustable ----
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
-TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker} # of a CPU machine: the environment of a run on Tinker
+TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker} # of a CPU or RoboLab machine: the environment of a run on Tinker
 # the machine's own disk: not a shared file system, and not a /tmp held in memory
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
 PORT=${PORT:-6379} # of the head
@@ -127,10 +127,13 @@ install_graphics_libraries() {
 }
 
 # A RoboLab simulator machine, without a container: the Apps run Isaac Sim's pip packages in RoboLab's uv
-# environment, the machine's Ray is the training's.
+# environment, the machine's Ray is the training's: verl's, or a run on Tinker's where verl's is not installed.
 configure_robolab_machine() {
   local path
   : "${HEAD_ADDRESS:?the address of the head}"
+  if [ ! -e "$RAY" ]; then
+    RAY=$TINKER_ENV/bin/ray
+  fi
   SIM_RUNTIME_DIR=$(readlink -f "${SIM_RUNTIME_DIR:-$WORK_DIR/robolab_runtime}")
   export ROBOLAB_PYTHON=${ROBOLAB_PYTHON:-$WORK_DIR/envs/robolab/bin/python}
   export ROBOLAB_LOCAL_DIR=${ROBOLAB_LOCAL_DIR:-$LOCAL_DIR/robolab_sim}
