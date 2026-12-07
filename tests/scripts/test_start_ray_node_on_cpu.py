@@ -79,9 +79,38 @@ def test_a_machine_s_own_directory_that_exists_keeps_its_mode(node_start):
     assert stat.S_IMODE(node_start.local_dir.stat().st_mode) == 0o755
 
 
+def test_a_cpu_machine_offers_its_own_cpus_and_a_gpu_machine_120_unless_num_cpus_says(node_start):
+    # a CPU machine runs the ray of a run on Tinker, and asks no GPU driver
+    (node_start.directory / "env").rename(node_start.directory / "tinker_env")
+    machine_cpus = subprocess.run(["nproc"], capture_output=True, text=True, check=True).stdout.strip()
+
+    cpu_arguments = node_start.run("cpu", TINKER_ENV=str(node_start.directory / "tinker_env"))
+    (node_start.directory / "tinker_env").rename(node_start.directory / "env")
+    rollout_arguments = node_start.run("rollout")
+
+    assert f"--num-cpus={machine_cpus}" in cpu_arguments
+    assert "--num-cpus=120" in rollout_arguments
+
+
 def test_a_rollout_machine_registers_its_libero_slots_next_to_its_role(node_start):
     arguments = node_start.run("rollout", LIBERO_SERVERS_PER_NODE="12")
     [resources] = [argument for argument in arguments if argument.startswith("--resources=")]
 
     # what a LIBERO family counts its servers from (server_n of its env class)
     assert json.loads(resources.removeprefix("--resources=")) == {"rollout": GPU_N, "libero": 12}
+
+
+def test_a_cpu_machine_offers_its_libero_slots_on_the_ray_of_a_run_on_tinker_and_asks_no_gpu_driver(node_start):
+    # a machine without a GPU has no driver to list one: a call of it would end the start
+    (node_start.directory / "bin/nvidia-smi").write_text("#!/bin/sh\nexit 1\n")
+    # the environment of a run on Tinker, whose ray is the one that records its arguments
+    (node_start.directory / "env").rename(node_start.directory / "tinker_env")
+
+    arguments = node_start.run(
+        "cpu", TINKER_ENV=str(node_start.directory / "tinker_env"), LIBERO_SERVERS_PER_NODE="48", NUM_CPUS="144"
+    )
+
+    [resources] = [argument for argument in arguments if argument.startswith("--resources=")]
+    assert json.loads(resources.removeprefix("--resources=")) == {"libero": 48}
+    assert "--num-gpus=0" in arguments and "--num-cpus=144" in arguments
+    assert "--head" in arguments

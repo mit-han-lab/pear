@@ -7,6 +7,9 @@
 #   bash scripts/start_ray_node.sh rollout <head ip>:6379    # the vLLM replicas and LIBERO's simulators
 #   bash scripts/start_ray_node.sh robodojo <head ip>:6379   # a RoboDojo simulator machine
 #   bash scripts/start_ray_node.sh robolab <head ip>:6379    # a RoboLab simulator machine
+# A run whose model Tinker serves and trains needs no GPU machine: its cluster is CPU machines, the head first.
+#   bash scripts/start_ray_node.sh cpu                       # the first machine: LIBERO's simulators and the Ray head
+#   bash scripts/start_ray_node.sh cpu <head ip>:6379        # the other machines
 # Start it from a clean shell: a Conda base's compiler variables and library paths would reach the simulators. On a
 # shared network turn on Ray's token authentication, on every machine and for the recipe:
 #   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=<a file only you can read>
@@ -14,19 +17,21 @@ set -euo pipefail
 
 # resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-ROLE=${1:?trainer | rollout | robodojo | robolab}
+ROLE=${1:?trainer | rollout | cpu | robodojo | robolab}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
 cd "$ROOT"
 
 # ---- user-adjustable ----
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
+TINKER_ENV=${TINKER_ENV:-$WORK_DIR/envs/tinker} # of a CPU machine: the environment of a run on Tinker
 # the machine's own disk: not a shared file system, and not a /tmp held in memory
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
-PORT=${PORT:-6379}        # of the head
-NUM_CPUS=${NUM_CPUS:-120} # the CPU slots a trainer or rollout machine offers
-# a rollout machine's LIBERO servers, one CPU slot each: a run starts one per slot of its cluster; enough that the
-# machine's sessions seldom queue for a simulator, speculative decoding's shorter generation included
+PORT=${PORT:-6379} # of the head
+# the CPU slots a machine offers: a trainer's or rollout machine's 120; a CPU machine's, its own CPUs
+NUM_CPUS=${NUM_CPUS:-$([ "$ROLE" = cpu ] && nproc || echo 120)}
+# a rollout or CPU machine's LIBERO servers, one CPU slot each: a run starts one per slot of its cluster; enough that
+# the machine's sessions seldom queue for a simulator, speculative decoding's shorter generation included
 LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-32}
 # shared memory next to the replicas' LMCache tiers and TransferQueue's storage units, so not Ray's default (up to
 # 30% of RAM)
@@ -37,7 +42,11 @@ OBJECT_STORE_GB=${OBJECT_STORE_GB:-64}
 # shellcheck disable=SC2174  # the mode is for the directory named, not for the parents -p makes
 mkdir -p -m 700 "$LOCAL_DIR"
 export RAY_TMPDIR=${RAY_TMPDIR:-$LOCAL_DIR/ray}
-GPU_N=$(nvidia-smi -L | wc -l)
+# a CPU machine has no GPU to count, and may have no driver to ask
+GPU_N=0
+if [ "$ROLE" != cpu ]; then
+  GPU_N=$(nvidia-smi -L | wc -l)
+fi
 RAY=$VERL_ENV/bin/ray
 # Ray's processes import from it: the sitecustomize.py that presizes the descriptor table, which the raylet and
 # gcs_server inherit
@@ -67,6 +76,14 @@ configure_gpu_machine() {
     exit 1
   fi
   PORT_ARGS=(--min-worker-port="$MIN_WORKER_PORT" --max-worker-port="$MAX_WORKER_PORT")
+}
+
+# A CPU machine of a run on Tinker: LIBERO's servers on its CPU slots, the machine's Ray the environment install.sh
+# built for such a run, and a simulator machine's object store, which holds the servers' results in flight.
+configure_cpu_machine() {
+  RAY=$TINKER_ENV/bin/ray
+  RESOURCES="{\"libero\": $LIBERO_SERVERS_PER_NODE}"
+  OBJECT_STORE_GB=$SIM_OBJECT_STORE_GB
 }
 
 # A RoboDojo simulator machine, inside the Isaac container: the Apps run the image's
@@ -151,6 +168,10 @@ case "$ROLE" in
   trainer | rollout)
     configure_gpu_machine
     ;;
+  cpu)
+    configure_cpu_machine
+    configure_simulator_processes
+    ;;
   robodojo)
     configure_robodojo_machine
     configure_simulator_processes
@@ -160,7 +181,7 @@ case "$ROLE" in
     configure_simulator_processes
     ;;
   *)
-    echo "unknown role $ROLE (trainer | rollout | robodojo | robolab)"
+    echo "unknown role $ROLE (trainer | rollout | cpu | robodojo | robolab)"
     exit 1
     ;;
 esac

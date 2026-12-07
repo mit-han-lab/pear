@@ -43,6 +43,11 @@ The Apps cap the sessions in flight: `SIM_NNODES` x GPUs per node x Apps per GPU
 
 The records and the summary land in `$RUN/val_dumps/eval_<step>.jsonl` and `$RUN/val_dumps/eval_<step>_summary.json`.
 
+A model on Tinker evaluates on LIBERO with [`tinker/eval_libero.sh`](tinker/eval_libero.sh), on CPU machines. It
+takes the same variables as the training's ([Inkling 2 Mini on Tinker](../models/inkling_2_mini_pear/train/README.md)),
+and `MODEL_FILE` names the model's file of `examples/models` (Inkling 2 Mini's by default; Inkling 2 Small's is
+`inkling_2_small_pear/inkling_2_small.sh`).
+
 ## General Benchmarks
 
 The general benchmarks run through [EvalScope](https://github.com/modelscope/evalscope), on vLLM servers of their own.

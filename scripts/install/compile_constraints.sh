@@ -5,10 +5,12 @@
 # and no work directory.
 #   bash scripts/install/compile_constraints.sh <environment>
 #   environments: verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station | claude_code
+#                 | tinker
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-ENVIRONMENT=${1:?verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station | claude_code}
+ENVIRONMENTS="verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station | claude_code | tinker"
+ENVIRONMENT=${1:?$ENVIRONMENTS}
 ENVIRONMENT_DIR=$ROOT/scripts/install/$ENVIRONMENT
 # a simulator environment's directory
 SIM_ENVIRONMENT_DIR=$ROOT/scripts/install/sim/$ENVIRONMENT
@@ -56,10 +58,13 @@ case "$ENVIRONMENT" in
   claude_code)
     PYTHON_VERSION=$CLAUDE_CODE_PYTHON_VERSION
     ;;
+  tinker)
+    PYTHON_VERSION=$TINKER_PYTHON_VERSION
+    INDEX_ARGS=(--torch-backend cpu)
+    ;;
   *)
     echo "unknown environment $ENVIRONMENT" >&2
-    echo "  environments: verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station" \
-      "| claude_code" >&2
+    echo "  environments: $ENVIRONMENTS" >&2
     exit 1
     ;;
 esac

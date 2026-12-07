@@ -20,6 +20,7 @@ TARGETS = [
     "station",
     "server",
     "claude_code",
+    "tinker",
     "libero",
     "libero_plus",
     "libero_pro",

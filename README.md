@@ -35,6 +35,8 @@ PEAR trains with:
 - Rollouts with MTP speculative decoding
 - Optimized kernels for H100, H200 and GB300
 - Simulators on the same Ray cluster: MuJoCo on CPUs, Isaac Sim on GPUs
+- A [Tinker](https://tinker-docs.thinkingmachines.ai) backend: LoRA RL of Inkling 2 Mini and Inkling 2 Small on Tinker's
+  service, with the driver and the simulators on CPU machines
 
 PEAR evaluates with:
 
@@ -74,6 +76,8 @@ Then start a Ray cluster and launch your first run:
 | Model | Recipes |
 | --- | --- |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | [train](examples/models/qwen3_8_27b_pear/train), [deploy](examples/models/qwen3_8_27b_pear/deploy) |
+| [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), on Tinker | [train](examples/models/inkling_2_mini_pear/train/README.md), [eval](examples/eval/tinker) |
+| Inkling 2 Small, on Tinker | [train](examples/models/inkling_2_small_pear/train/README.md), [eval](examples/eval/tinker) |
 
 ## Supported Environments
 
@@ -98,6 +102,7 @@ Then start a Ray cluster and launch your first run:
 | --- | --- |
 | NVIDIA Blackwell | GB300, RTX PRO 6000 and RTX 5090 (the model server) |
 | NVIDIA Hopper | H100, H200 |
+| CPU only | Runs on Tinker: the model trains on Tinker's service, the driver and the simulators on CPU machines |
 
 ## Acknowledgment
 

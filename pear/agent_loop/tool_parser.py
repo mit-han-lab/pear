@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
-
-from pear.agent_loop.protocol import JsonBlockProtocol
+from pear.agent_loop.protocol import JsonBlockProtocol, NoAction
 from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
 from verl.tools.schemas import OpenAIFunctionToolSchema
 from verl.utils.ray_utils import get_event_loop
@@ -33,18 +31,12 @@ class JsonBlockToolParser(ToolParser):
         answer has no usable one."""
         text = await get_event_loop().run_in_executor(None, self.tokenizer.decode, responses_ids)
         answer = text.rpartition(self.THINK_END)[2] if self.THINK_END else text
-        blocks = JsonBlockProtocol.JSON_BLOCK_PATTERN.findall(answer)
-        if not blocks:
-            raise NoToolCall("no ```json block found", text, answer)
-
         try:
-            json.loads(blocks[-1])  # the call carries the block's text: here it only has to parse
-        except json.JSONDecodeError as exc:
-            raise NoToolCall(
-                f"the ```json block is not valid JSON ({exc.msg} at line {exc.lineno})", text, answer
-            ) from None
+            block = JsonBlockProtocol.action_block(answer)  # the call carries the block's text
+        except NoAction as exc:
+            raise NoToolCall(str(exc), text, answer) from None
 
-        return text, [FunctionCall(name=tools[0].function.name, arguments=blocks[-1])]
+        return text, [FunctionCall(name=tools[0].function.name, arguments=block)]
 
 
 class NoToolCall(ValueError):

@@ -9,7 +9,7 @@ class PullRequestTitle:
     TITLE_VARIABLE = "PR_TITLE"  # the workflow passes the title in it
     # where a change is filed: the packages of pear/, then the repository's other parts
     MODULES = (
-        *("agent_loop", "envs", "sim", "trainer", "rollout", "deploy", "models", "eval", "monitor", "utils"),
+        *("agent_loop", "envs", "sim", "trainer", "rollout", "deploy", "models", "eval", "monitor", "utils", "tinker"),
         *("examples", "scripts", "install", "tests", "3rdparty", "ci", "docs", "misc"),
     )
     TYPES = ("feat", "fix", "refactor", "perf", "test", "docs", "chore")
