@@ -43,6 +43,8 @@ def load_config(overrides: list[str]):
         raise ValueError("Tinker training requires at least two rollouts per group")
     if config.data.train_batch_size < 1:
         raise ValueError("train_batch_size must be positive")
+    if config.algorithm.get("adv_estimator", "grpo") != "grpo":
+        raise ValueError("Tinker training requires algorithm.adv_estimator=grpo")
     actor = config.actor_rollout_ref.actor
     if actor.entropy_coeff != 0:
         raise ValueError("Tinker training requires actor.entropy_coeff=0")

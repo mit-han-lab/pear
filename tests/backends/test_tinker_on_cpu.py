@@ -11,6 +11,7 @@ pytest.importorskip("tinker_cookbook")
     [
         ("actor_rollout_ref.rollout.n=1", "at least two rollouts"),
         ("trainer.val_only=true", "does not support trainer.val_only"),
+        ("algorithm.adv_estimator=grpo_length_penalty", "requires algorithm.adv_estimator=grpo"),
         ("actor_rollout_ref.actor.entropy_coeff=0.2", "requires actor.entropy_coeff=0"),
         ("actor_rollout_ref.actor.use_kl_loss=true", "requires actor.use_kl_loss=false"),
         ("actor_rollout_ref.actor.ppo_mini_batch_size=2", "ppo_mini_batch_size to equal data.train_batch_size"),
