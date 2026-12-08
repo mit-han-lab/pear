@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import (
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.schedule import (
     ATT_KV_HEADS,
     ATT_PAGE,
     ATT_ROW_BYTES,
@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # annotations only
 
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.proposal import DraftProposal
+    from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.proposal import DraftProposal
 
 logger = get_logger(__name__)
 
@@ -67,48 +67,39 @@ MROPE_SECTIONS = (11, 11, 10)  # Qwen3.5's interleaved M-RoPE (t, h, w) over the
 ROTARY_DIM = 64
 GDN_CONV_TAPS = 3  # the conv state's stored inputs (kernel width 4)
 GDN_HV, GDN_V, GDN_K = 48, 128, 128  # Gated DeltaNet value heads, their dim, the key dim (csrc/gdn_t.cuh)
+# the spec sampler's phases in the draft's lists after its fc (schedule.py attach_draft): the fc's weights stream while
+# they run; their scratch in the draft's B buffer from SS_DRAFT_OFF (megakernel.cu), past the fc's B footprint
+SS_DRAFT_OFF = 55296
 
 
 @dataclass
-class Fp8Linear:
-    """A per-tensor FP8 linear (ModelOpt): weight [N, K] e4m3 as bytes, the input scale, the product of the scales."""
+class Bf16Linear:
+    """An unquantized linear: vLLM's bf16 weight [N, K] read in place (no copy, no re-layout)."""
 
     weight: torch.Tensor
-    input_scale: float
-    alpha: float
 
     @classmethod
-    def from_vllm(cls, linear: torch.nn.Module) -> Fp8Linear:
-        """vLLM's linear (its weight stored as the transposed view)."""
-        weight = linear.weight.t()
-        assert weight.dtype == torch.float8_e4m3fn and weight.is_contiguous(), "per-tensor FP8 weight [N, K] expected"
-        assert linear.input_scale.numel() == 1 and linear.weight_scale.numel() == 1
-        input_scale, weight_scale = float(linear.input_scale), float(linear.weight_scale)
+    def from_vllm(cls, linear: torch.nn.Module, name: str) -> Bf16Linear:
+        """vLLM's linear (its weight [out, in]); anything but a contiguous bf16 [N, K] is rejected."""
+        weight = linear.weight
+        if weight.dtype != torch.bfloat16 or weight.dim() != 2 or not weight.is_contiguous():
+            raise TypeError(
+                f"BF16 megakernel: {name} is {weight.dtype} {tuple(weight.shape)} "
+                f"(contiguous {weight.is_contiguous()}), "
+                "a contiguous bf16 [N, K] weight expected (the checkpoint's metadata says unquantized)"
+            )
 
-        return cls(weight=weight.view(torch.uint8), input_scale=input_scale, alpha=input_scale * weight_scale)
+        # vLLM's unquantized methods: a linear's, and the LM head's (a ParallelLMHead is an embedding)
+        unquantized_methods = ("UnquantizedLinearMethod", "UnquantizedEmbeddingMethod")
+        if (
+            getattr(linear, "quant_method", None) is not None
+            and type(linear.quant_method).__name__ not in unquantized_methods
+        ):
+            raise TypeError(
+                f"BF16 megakernel: {name} runs {type(linear.quant_method).__name__}, not an unquantized linear"
+            )
 
-
-@dataclass
-class Nvfp4Linear:
-    """An NVFP4 linear (ModelOpt): packed e2m1 weight [N, K / 2], swizzled e4m3 block scales, the global scales."""
-
-    weight: torch.Tensor
-    block_scales: torch.Tensor
-    alpha: float
-    input_global_scale_inv: float
-
-    @classmethod
-    def from_vllm(cls, linear: torch.nn.Module) -> Nvfp4Linear:
-        """vLLM's linear."""
-        assert linear.weight.dtype == torch.uint8 and linear.weight.is_contiguous()
-        assert not getattr(linear, "weights_padding_cols", 0)
-
-        return cls(
-            weight=linear.weight,
-            block_scales=linear.weight_scale.view(torch.uint8),
-            alpha=float(linear.alpha),
-            input_global_scale_inv=float(linear.input_global_scale_inv),
-        )
+        return cls(weight=weight)
 
 
 @dataclass
@@ -123,13 +114,13 @@ class Norm:
 class GDNCore:
     """A Gated DeltaNet layer's projections, core parameters and state cache (its KV cache group)."""
 
-    in_proj: Fp8Linear  # q, k, v, z rows
+    in_proj: Bf16Linear  # q, k, v, z rows
     ba_weight: torch.Tensor  # in_proj_ba, bf16 [2 * heads, K]
     conv_weight: torch.Tensor  # [conv_dim, 4]
     a_log: torch.Tensor
     dt_bias: torch.Tensor
     norm: Norm
-    out_proj: Fp8Linear
+    out_proj: Bf16Linear
     conv_state: torch.Tensor  # [slots][taps][conv_dim] bf16
     ssm_state: torch.Tensor  # [slots][heads][v][k] fp32
     group: int
@@ -140,8 +131,8 @@ class GDNCore:
 class AttentionCore:
     """A full-attention layer's projections, norms, rotary table and KV cache (its KV cache group)."""
 
-    qkv: Fp8Linear
-    o_proj: Fp8Linear
+    qkv: Bf16Linear
+    o_proj: Bf16Linear
     q_norm: torch.Tensor
     k_norm: torch.Tensor
     eps: float
@@ -158,8 +149,8 @@ class Layer:
     core: GDNCore | AttentionCore
     in_norm: Norm
     post_norm: Norm
-    gate_up: Nvfp4Linear
-    down: Nvfp4Linear
+    gate_up: Bf16Linear
+    down: Bf16Linear
 
 
 @dataclass
@@ -169,7 +160,7 @@ class ModelView:
     layers: list[Layer]
     embed: torch.Tensor
     final_norm: Norm
-    lm_head: Nvfp4Linear
+    lm_head: Bf16Linear
     block_size: int
     zero_meta: tuple | None = None  # vLLM's KVBlockZeroer segments (addresses, strides, pages), if any
     # per KV cache group the V2 runner's device block table [requests][blocks] int32
@@ -208,8 +199,8 @@ class ModelView:
                 assert rotary.rotary_dim == ROTARY_DIM and rotary.is_neox_style
                 name = attention.attn.layer_name
                 core = AttentionCore(
-                    qkv=Fp8Linear.from_vllm(attention.qkv_proj),
-                    o_proj=Fp8Linear.from_vllm(attention.o_proj),
+                    qkv=Bf16Linear.from_vllm(attention.qkv_proj, f"{attention.attn.layer_name}.qkv_proj"),
+                    o_proj=Bf16Linear.from_vllm(attention.o_proj, f"{attention.attn.layer_name}.o_proj"),
                     q_norm=attention.q_norm.weight,
                     k_norm=attention.k_norm.weight,
                     eps=attention.q_norm.variance_epsilon,
@@ -223,15 +214,15 @@ class ModelView:
                 conv_state, ssm_state = context[gdn.prefix].kv_cache[:2]
                 conv_dim = gdn.conv1d.weight.shape[0]
                 assert gdn.A_log.dtype == torch.float32 and gdn.dt_bias.dtype == torch.bfloat16
-                assert gdn.in_proj_ba.weight.dtype == torch.bfloat16, "in_proj_ba stays bf16 (ModelOpt's recipe)"
+                assert gdn.in_proj_ba.weight.dtype == torch.bfloat16, "in_proj_ba bf16"
                 core = GDNCore(
-                    in_proj=Fp8Linear.from_vllm(gdn.in_proj_qkvz),
+                    in_proj=Bf16Linear.from_vllm(gdn.in_proj_qkvz, f"{gdn.prefix}.in_proj_qkvz"),
                     ba_weight=gdn.in_proj_ba.weight.contiguous(),
                     conv_weight=gdn.conv1d.weight.view(conv_dim, -1).contiguous(),
                     a_log=gdn.A_log,
                     dt_bias=gdn.dt_bias,
                     norm=Norm(gdn.norm.weight, gdn.norm.eps),
-                    out_proj=Fp8Linear.from_vllm(gdn.out_proj),
+                    out_proj=Bf16Linear.from_vllm(gdn.out_proj, f"{gdn.prefix}.out_proj"),
                     conv_state=conv_state,
                     ssm_state=ssm_state,
                     group=group_of[gdn.prefix],
@@ -244,8 +235,8 @@ class ModelView:
                     post_norm=Norm(
                         layer.post_attention_layernorm.weight, layer.post_attention_layernorm.variance_epsilon
                     ),
-                    gate_up=Nvfp4Linear.from_vllm(layer.mlp.gate_up_proj),
-                    down=Nvfp4Linear.from_vllm(layer.mlp.down_proj),
+                    gate_up=Bf16Linear.from_vllm(layer.mlp.gate_up_proj, f"layer {len(layers)} gate_up_proj"),
+                    down=Bf16Linear.from_vllm(layer.mlp.down_proj, f"layer {len(layers)} down_proj"),
                 )
             )
 
@@ -258,7 +249,7 @@ class ModelView:
             layers=layers,
             embed=decoder.embed_tokens.weight,
             final_norm=Norm(decoder.norm.weight, decoder.norm.variance_epsilon),
-            lm_head=Nvfp4Linear.from_vllm(language_model.lm_head),
+            lm_head=Bf16Linear.from_vllm(language_model.lm_head, "lm_head"),
             block_size=block_size,
             zero_meta=meta,
             block_tables=[block_table.gpu for block_table in runner.block_tables.block_tables],
@@ -312,21 +303,22 @@ class ModelView:
 
 class DecodeStep:
     """One sequence's verify step of T <= NT tokens as one megakernel launch: embedding, the decoder layers, the final
-    norm, the NVFP4 LM head (logits [T, vocab]), the spec sampler and the draft's proposal, on vLLM's KV cache and
+    norm, the bf16 LM head (logits [T, vocab]), the spec sampler and the draft's proposal, on vLLM's KV cache and
     Gated DeltaNet states."""
 
     # Numerics follow vLLM's compiled decode step: the post-attention residual h = o + resid stays fp32, the next
-    # residual is bf16(mlp + h), the FP8 inputs are quantized from the fp32 normed value, the attention gate is not
-    # rounded before its quantization; the cores follow vLLM's decode kernels, the LM head and the sampler vLLM's
+    # residual is bf16(mlp + h), the GEMVs' bf16 inputs are rounded from the fp32 normed value, the attention's gated
+    # output is rounded once; the cores follow vLLM's decode kernels, the LM head and the sampler vLLM's
 
     DRAFT_OP_BASE = 32  # the draft's op codes in the step's instruction lists (megakernel.cu DK_OP_BASE)
+    DRAFT_FC_OP = 1  # the draft's fc op code from DRAFT_OP_BASE, first in its lists (draft/schedule.py Op.GEMV)
     SPEC_MIN_ROWS = 2  # a spec step's rows at least: the token and one draft
     MPOS_WORDS = 3  # the record's M-RoPE positions (t, h, w) from SR_MPOS
     INT32_BYTES = 4  # of a step record word and of an entry of num_computed
     GDN_HEAD_ITEMS = 3  # the core's work items per value head (gdn_t.cuh), each with its part of ssx's sums of squares
     SEED = 0x5EED  # the sampler's Philox seed is drawn from it
     SEED_BITS = 62  # the drawn seed's width in bits
-    ACT_SENTINEL = 0xFF  # out_proj's operand bytes until the core's gated RMSNorm writes them (no FP8 code is 0xFF)
+    ACT_SENTINEL = 0xFF  # out_proj's operand bytes until the core's gated RMSNorm writes them (bf16 words of 0xFFFF)
 
     def __init__(self, view: ModelView, device: torch.device, draft: DraftProposal) -> None:
         self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -373,7 +365,18 @@ class DecodeStep:
         # the draft's proposal (draft.proposal.DraftProposal) after the step on every SM, the spec sampler's tokens its
         # anchor: its standalone schedule's lists (its descriptors, counters and epoch its own), the launch's draft
         # phase waiting for the sampler's last counter and the last aux layer's
-        self.schedule.attach_draft(draft.schedule.relocated(self.DRAFT_OP_BASE), {self.sampler_ctr, self.aux_ctr})
+        self.draft = draft
+        # with a draft, the spec sampler's phases move into its lists after its fc (ss_in_draft), their scratch past the
+        # fc's B footprint; without one they stay last in the step's lists
+        if draft is not None:
+            end = draft.schedule.first_b_end
+            assert end is not None and end <= SS_DRAFT_OFF, f"the fc's B footprint {end} past the sampler's scratch"
+            self.schedule.attach_draft(
+                draft.schedule.relocated(self.DRAFT_OP_BASE),
+                {self.sampler_ctr, self.aux_ctr},
+                ss_in_draft=True,
+                dk_gemv=self.DRAFT_OP_BASE + self.DRAFT_FC_OP,
+            )
         self.tensors = self.schedule.finalize()
 
         n_instr = self.tensors["instrs"].numel() // INSTR.size
@@ -498,7 +501,7 @@ class DecodeStep:
             sampler_words[SS_TOP_P : SS_TOP_P + 1].view(np.float32)[0] = spec_inputs["top_p"]
 
         tensors = self.tensors
-        torch.ops.pear_deploy_blackwell_nvfp4.run(
+        torch.ops.pear_deploy_blackwell_bf16.run(
             tensors["instrs"],
             tensors["sm_off"],
             tensors["descs"],
@@ -507,8 +510,8 @@ class DecodeStep:
             tensors["epoch"],
             self.num_sms,
             self.record,
-            0,  # (no trace buffers: the op's trace and strace)
-            0,
+            0,  # the kernel's trace pointer: none
+            0,  # the kernel's timer-stamp pointer (strace): none
             header,
             *self.draft_launch(draft_args, slot),
         )
@@ -539,7 +542,7 @@ class DecodeStep:
         embeddings = torch.zeros(NT, hidden_size, dtype=torch.bfloat16, device=device)
         embed_ctr = schedule.add_embed(table=view.embed, out=embeddings, rec=record_ptr)
         dep, in_proj_outputs = self.in_proj(
-            schedule, layers[0], dep=embed_ctr, pro=dict(pro=Pro.NORM_IN, in0=embeddings)
+            schedule, layers[0], dep=embed_ctr, pro=dict(pro=Pro.NORM_IN, in0=embeddings), is_first_layer=True
         )
         residual = embeddings
         schedule.keep.append(embeddings)
@@ -559,12 +562,11 @@ class DecodeStep:
             schedule.keep.append(post_attention_residual)
             gate_up_ctr, gate_up_desc = schedule.add_gemv(
                 w=gate_up.weight,
-                kind=Kind.NVFP4,
+                kind=Kind.BF16,
                 K=hidden_size,
                 dep=out_proj_ctr,
-                sf=gate_up.block_scales,
-                alpha=gate_up.alpha,
-                gs=gate_up.input_global_scale_inv,
+                alpha=1.0,
+                gs=1.0,
                 eps=post_norm.eps,
                 pro=Pro.NORM_RESID,
                 src=out_proj_desc,
@@ -572,7 +574,7 @@ class DecodeStep:
                 x_out=post_attention_residual,
                 res_in=residual,
                 res_bf16=True,
-                act_gs=down.input_global_scale_inv,
+                act_gs=1.0,  # (gate||up: its epilogue publishes down's bf16 operand)
             )
             # o_proj / out_proj's finishers build gate_up's B (the residual: the previous down's x copies)
             finisher_x = schedule.link_shared_b(
@@ -582,18 +584,18 @@ class DecodeStep:
             self.pre_at = schedule.mark()
             down_ctr, down_desc = schedule.add_gemv(
                 w=down.weight,
-                kind=Kind.NVFP4,
-                K=down.weight.shape[1] * 2,  # (two e2m1 values a byte)
+                kind=Kind.BF16,
+                K=down.weight.shape[1],
                 dep=gate_up_ctr,
-                sf=down.block_scales,
-                alpha=down.alpha,
-                gs=down.input_global_scale_inv,
+                alpha=1.0,
+                gs=1.0,
                 pro=Pro.ACT,
                 src=gate_up_desc,
                 in0=schedule.acc[gate_up_desc]["act"],
                 is_exact=True,
                 val=True,
                 fin=True,
+                role="down",
             )
 
             if i + 1 < len(layers):
@@ -621,8 +623,8 @@ class DecodeStep:
                     ba_w=None if next_is_attn else in_proj_outputs[2],
                 )
                 schedule.shared_b_consumer(in_proj_outputs[0])
-                if not next_is_attn:  # (in_proj_z: in_proj_qkv's twin, staged from the same B by its prologue)
-                    schedule.shared_b_twin(in_proj_outputs[1], in_proj_outputs[0])
+                if not next_is_attn:  # (in_proj_z: a second consumer of the same published B, its own staging)
+                    schedule.shared_b_also(in_proj_outputs[1], in_proj_outputs[0])
                 if i + 1 in view.aux_layers:  # (its counter releases the residual slices: the draft's fc waits on it)
                     self.aux_ctr = schedule.draft_rows_ctr
 
@@ -630,12 +632,11 @@ class DecodeStep:
         final_norm, lm_head = view.final_norm, view.lm_head
         lm_head_ctr, lm_head_desc = schedule.add_gemv(
             w=lm_head.weight,
-            kind=Kind.NVFP4,
+            kind=Kind.BF16,
             K=hidden_size,
             dep=down_ctr,
-            sf=lm_head.block_scales,
-            alpha=lm_head.alpha,
-            gs=lm_head.input_global_scale_inv,
+            alpha=1.0,
+            gs=1.0,
             eps=final_norm.eps,
             pro=Pro.NORM_RESID,
             src=down_desc,
@@ -653,23 +654,30 @@ class DecodeStep:
 
         return schedule
 
-    def in_proj(self, schedule: Schedule, layer: Layer, *, dep: int, pro: dict) -> tuple[int, list]:
-        """Layer `layer`'s input RMSNorm + projections (FP8 qkv / qkvz, bf16 ba); returns (dependency, [desc, ...])."""
+    def in_proj(
+        self, schedule: Schedule, layer: Layer, *, dep: int, pro: dict, is_first_layer: bool = False
+    ) -> tuple[int, list]:
+        """Layer `layer`'s input RMSNorm + projections (bf16 qkv / qkvz and ba); returns (dependency, [desc, ...])."""
+        # is_first_layer: the first layer's, on the embedding (its RMSNorm in the prologue, NORM_IN)
         in_norm = layer.in_norm
-        gemv_args = dict(eps=in_norm.eps, nw=in_norm.weight, K=K_NORM, is_aligned=True, **pro)
+        gemv_args = (
+            dict(K=K_NORM, is_aligned=True, **pro)
+            if pro["pro"] == Pro.ACT
+            else dict(eps=in_norm.eps, nw=in_norm.weight, K=K_NORM, is_aligned=True, **pro)
+        )
         if isinstance(layer.core, AttentionCore):
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
-                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, **gemv_args
+                w=qkv.weight, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, **gemv_args
             )
             return proj_ctr, [proj_desc]
 
         core = layer.core
         qkvz, ba_weight = core.in_proj, core.ba_weight
-        if pro["pro"] == Pro.NORM_IN:
+        if is_first_layer:
             # the first layer, on the embedding: in_proj_qkvz and in_proj_ba as ops (the core reads both outputs)
             proj_ctr, proj_desc = schedule.add_gemv(
-                w=qkvz.weight, kind=Kind.FP8, dep=dep, alpha=qkvz.alpha, gs=qkvz.input_scale, **gemv_args
+                w=qkvz.weight, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, **gemv_args
             )
             gemv_args.pop("is_aligned")
             ba_bytes = ba_weight.view(torch.uint8).view(ba_weight.shape[0], -1)
@@ -684,25 +692,23 @@ class DecodeStep:
         qkvz_weight = qkvz.weight
         assert qkvz_weight.shape[0] == core.conv_weight.shape[0] + z_rows
         proj_ctr, proj_desc = schedule.add_gemv(
-            w=qkvz_weight[:-z_rows],
-            kind=Kind.FP8,
-            dep=dep,
-            alpha=qkvz.alpha,
-            gs=qkvz.input_scale,
-            has_ll_parts=True,
-            **gemv_args,
+            w=qkvz_weight[:-z_rows], kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, has_ll_parts=True, **gemv_args
         )
+        # in_proj_z on the same input: the same RMSNorm consumer (shared_b_also: it stages the published B itself, one B
+        # buffer), its outputs as tagged words the out_proj's gated norm polls
+        z_gemv_args = dict(gemv_args)
+        z_gemv_args.pop("is_aligned", None)
         _, z_desc = schedule.add_gemv(
             w=qkvz_weight[-z_rows:],
-            kind=Kind.FP8,
-            K=K_NORM,
-            dep=NO_CTR,
-            alpha=qkvz.alpha,
-            gs=qkvz.input_scale,
-            pro=Pro.COPY_B,
+            kind=Kind.BF16,
+            dep=dep,
+            alpha=1.0,
+            gs=1.0,
             is_exact=True,
             balance=proj_desc,
             has_ll_out=True,
+            role="in_z",
+            **z_gemv_args,
         )
 
         return proj_ctr, [proj_desc, z_desc, ba_weight]
@@ -732,23 +738,23 @@ class DecodeStep:
             eps=core.eps,
             sections=MROPE_SECTIONS,
             zero_ctr=zero_ctr,
-            o_s_in=o_proj.input_scale,
             att_group=self.attn_groups.index(core.group),
         )
 
-        # the combine publishes the gated FP8 operand
+        # the combine publishes o_proj's gated bf16 operand
         return schedule.add_gemv(
             w=o_proj.weight,
-            kind=Kind.FP8,
+            kind=Kind.BF16,
             K=o_proj.weight.shape[1],
             dep=combine_ctr,
-            alpha=o_proj.alpha,
-            gs=o_proj.input_scale,
+            alpha=1.0,
+            gs=1.0,
             pro=Pro.ACT,
             in0=schedule.act_of_ctr[combine_ctr],
             is_exact=True,
             val=True,
             fin=True,
+            role="o_proj",
         )
 
     def gdn(
@@ -778,18 +784,17 @@ class DecodeStep:
         running_state = torch.zeros(GDN_HV, GDN_V, GDN_K, dtype=torch.float32, device=device)
         replay_record = torch.zeros(2, GDNT_REC_BYTES, dtype=torch.uint8, device=device)
 
-        # out_proj's gated RMSNorm in the core's output phase (GT_GNORM) writes out_proj's FP8 operand, 2 copies by
-        # launch parity at 0xFF until written (no code is 0xFF), which out_proj copies (PRO_ACT) without a dependency,
-        # re-polling the bytes still 0xFF; the gate z from in_proj_z's tagged words (layer 0: the qkvz sums)
-        out_proj_operand = torch.full((2, GDN_HV * CHUNK_B), self.ACT_SENTINEL, dtype=torch.uint8, device=device)
+        # out_proj's gated RMSNorm in the core's output phase (GT_GNORM) writes its bf16 operand (2 chunks a head), 2
+        # copies by launch parity at the sentinel 0xFFFF until written, which out_proj copies (PRO_ACT) with no
+        # dependency, re-polling the words still 0xFFFF; the gate z: in_proj_z's tagged words (layer 0: the qkvz sums)
+        out_proj_operand = torch.full((2, 2 * GDN_HV * CHUNK_B), self.ACT_SENTINEL, dtype=torch.uint8, device=device)
         z_words = None if is_first else schedule.acc[in_proj_outputs[1]]["llw"]
         # (ssx: the heads' partial sums of squares, exchanged)
         gated_norm = dict(
             act=out_proj_operand,
-            act_stride=GDN_HV * CHUNK_B,
+            act_stride=2 * GDN_HV * CHUNK_B,
             nw=core.norm.weight,
             eps=core.norm.eps,
-            s_in=out_proj.input_scale,
             ssx=torch.zeros(GDN_HV * self.GDN_HEAD_ITEMS * NT, dtype=torch.int64, device=device),
             zw=z_words,
             zrs=0 if z_words is None else z_words.numel() // NT,
@@ -810,23 +815,24 @@ class DecodeStep:
             step=record_ptr + self.INT32_BYTES * SR_GDNT,
             group=group,
             gnorm=gated_norm,
-            pre_at=None if is_first else self.pre_at,
+            pre_at=None if is_first else self.pre_at,  # (layer 0: its core replays the state itself)
             **ba_source,
         )
 
         out_proj_ctr, out_proj_desc = schedule.add_gemv(
             w=out_proj.weight,
-            kind=Kind.FP8,
+            kind=Kind.BF16,
             K=out_proj.weight.shape[1],
             dep=NO_CTR,
-            alpha=out_proj.alpha,
-            gs=out_proj.input_scale,
+            alpha=1.0,
+            gs=1.0,
             pro=Pro.ACT,
             in0=out_proj_operand,
-            act_stride=GDN_HV * CHUNK_B,
+            act_stride=2 * GDN_HV * CHUNK_B,
             is_exact=True,
             val=True,
             fin=True,
+            role="out_proj",
         )
         schedule.gn_out.add(out_proj_desc)
 
@@ -836,6 +842,9 @@ class DecodeStep:
         """The launch's draft arguments (megakernel.cu MKArgs): the DkArgs address (0: no draft in the launch), the SMs'
         first draft instructions, the sampler's and the last aux layer's counters."""
         # draft_args(slot): the device address of the draft's arguments for the sampler outputs of ring slot `slot`
+        if self.draft is None:
+            return 0, 0, 0, 0
+
         args_ptr = draft_args(slot) if draft_args is not None else 0
 
         return args_ptr, self.tensors["sm_draft"].data_ptr(), self.sampler_ctr, self.aux_ctr

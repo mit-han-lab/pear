@@ -12,13 +12,13 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 
 from pear.models.kernels import DeployKernels
-from pear.models.qwen3_5.deploy.blackwell.bf16.step import DecodeStep as Bf16DecodeStep
-from pear.models.qwen3_5.deploy.blackwell.gpu_backend import (
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.step import DecodeStep as Bf16DecodeStep
+from pear.models.qwen3_5.deploy.blackwell.megakernel.gpu_backend import (
     BlackwellBf16DeployGpuBackend,
     BlackwellDeployGpuBackend,
     BlackwellNvfp4DeployGpuBackend,
 )
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import DecodeStep as Nvfp4DecodeStep
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.step import DecodeStep as Nvfp4DecodeStep
 from pear.models.qwen3_5.deploy.deploy_kernels import Qwen3_5DeployKernels
 from pear.models.qwen3_5.deploy.gpu_backend import DeployGpuBackend, Nvfp4CheckpointMixin
 from pear.models.qwen3_5.deploy.memory_plan import MemoryPlan

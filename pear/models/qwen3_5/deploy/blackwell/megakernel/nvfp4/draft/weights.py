@@ -2,8 +2,8 @@ from dataclasses import dataclass
 
 import torch
 
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.quant import Fp4Weight
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.schedule import TILE_M
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.quant import Fp4Weight
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.schedule import TILE_M
 
 
 @dataclass

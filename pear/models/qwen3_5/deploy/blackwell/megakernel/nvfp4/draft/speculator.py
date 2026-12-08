@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,10 +8,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
-from pear.models.qwen3_5.deploy.blackwell.bf16.draft.proposal import DraftProposal
-from pear.models.qwen3_5.deploy.blackwell.bf16.draft.schedule import ARGS_WORDS, ArgBlocks
-from pear.models.qwen3_5.deploy.blackwell.bf16.draft.weights import DraftWeights
-from pear.models.qwen3_5.deploy.blackwell.bf16.step import RING
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.proposal import DraftProposal
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.schedule import ARGS_WORDS, ArgBlocks
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.weights import DraftWeights
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.step import RING
 
 if TYPE_CHECKING:  # annotations only
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -133,12 +132,9 @@ class ProposalLaunch:
             nstep=speculator.num_speculative_steps,
         )
 
-        # the bf16 draft everywhere: the kernel reads vLLM's tensors in place, the same ones vLLM's own draft paths
-        # (prefill, other shapes) run on, so nothing is written back
-        dtypes = sorted(set(weights.dtypes().values()))
-        logging.getLogger(__name__).warning(
-            "draft megakernel: the DFlash 2 draft's %d tensors read in place, dtypes %s", len(weights.tensors()), dtypes
-        )
+        # the 4-bit draft everywhere: vLLM's own draft paths (prefill, other shapes) run on the kernel's weights
+        weights.write_back(proposal.fp4_weights)
+        speculator.model.model._build_fused_kv_buffers()  # rebuilt: its fused K / V weight is a copy of the qkv rows
 
         return proposal
 

@@ -18,10 +18,10 @@ from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler as vllm_rejection
 from vllm.v1.worker.workspace import use_workspace_lane
 
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import NT, SS_HOST
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import DecodeStep, ModelView
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.speculator import ProposalLaunch
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.extension import BlackwellBf16Extension
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.schedule import NT, SS_HOST
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.step import DecodeStep, ModelView
 from pear.utils.logging_utils import get_logger
 
 if TYPE_CHECKING:  # annotations only
@@ -29,6 +29,7 @@ if TYPE_CHECKING:  # annotations only
     from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
+logger = get_logger(__name__)
 launch_log = get_logger(__name__ + ".launches", default_level="INFO")  # one line per launch and fallback, routed apart
 
 MROPE_SECTIONS = 3  # the (t, h, w) positions of a token
@@ -84,7 +85,7 @@ class TopKLogProbs:
         token_ids = torch.empty((rows, self.K + 1), dtype=torch.int64, device=logits.device)
         logprobs = torch.empty((rows, self.K + 1), dtype=torch.float32, device=logits.device)
         ranks = torch.empty(rows, dtype=torch.int64, device=logits.device)
-        torch.ops.pear_deploy_blackwell_nvfp4.topk_logprobs(
+        torch.ops.pear_deploy_blackwell_bf16.topk_logprobs(
             logits,
             sampled_token_ids.to(torch.int64),
             self.partials,
@@ -210,7 +211,7 @@ class LaunchedOutput(AsyncOutput):
         self.copy_event = torch.cuda.Event(blocking=True)  # recorded by copy_slot only
 
     def get_output(self) -> ModelRunnerOutput:
-        if self.seq is None or not torch.ops.pear_deploy_blackwell_nvfp4.wait_flag(
+        if self.seq is None or not torch.ops.pear_deploy_blackwell_bf16.wait_flag(
             self.step.ss_flags, self.slot, self.seq, self.WAIT_US
         ):
             self.copy_slot()
@@ -273,15 +274,32 @@ class DecodeLaunch:
             if reason is not None:
                 raise RuntimeError(f"the decode megakernel cannot run this engine: {reason}")
 
+            torch.cuda.synchronize()
+            allocated_before = torch.cuda.memory_allocated()
+            # the draft's proposal in the launch, on its bf16 weights read in place as vLLM's own draft paths read them
             proposal = ProposalLaunch.ensure(runner)
             # the kernel is built for verify steps of NT rows: NT - 1 drafts
             if proposal is None or proposal.nstep + 1 != NT:
                 raise RuntimeError(
                     f"the decode megakernel runs the verify steps of a DFlash 2 draft of {NT - 1} tokens"
                 )
-            BlackwellNvfp4Extension.load()
+            BlackwellBf16Extension.load()
+            torch.cuda.synchronize()
+            allocated_after_draft = torch.cuda.memory_allocated()
             cls.step = DecodeStep(view, runner.device, proposal)
             cls.topk = TopKLogProbs(runner.device)
+            torch.cuda.synchronize()
+            allocated_after_step, (free_bytes, total_bytes) = torch.cuda.memory_allocated(), torch.cuda.mem_get_info()
+            # the megakernel's own buffers live outside vLLM's gpu_memory_utilization share
+            logger.warning(
+                "decode megakernel: its own buffers %.1f MiB (the step %.1f MiB, the draft's proposal %.1f MiB); "
+                "device free %.2f of %.2f GiB",
+                (allocated_after_step - allocated_before) / 2**20,
+                (allocated_after_step - allocated_after_draft) / 2**20,
+                (allocated_after_draft - allocated_before) / 2**20,
+                free_bytes / 2**30,
+                total_bytes / 2**30,
+            )
             cls.spec_sampler = SpecSampler()
 
         def compute_topk_scores(

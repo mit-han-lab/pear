@@ -2,8 +2,7 @@ import math
 
 import torch
 
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.quant import Fp4Weight
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.schedule import (
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.schedule import (
     NB,
     NO_CTR,
     QB,
@@ -14,7 +13,7 @@ from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.schedule import (
     Epi,
     Resid,
 )
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.weights import DraftWeights
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.weights import DraftWeights
 
 HID, INTER, NQH, NKVH, HDIM = 5120, 17408, 32, 8, 128  # the DFlash 2 head's sizes (csrc dk_layout.cuh)
 NSTEP, TOPK, RANK = QB - 1, 16, 256  # drafts per proposal at most, candidates per position, the selector's rank
@@ -34,11 +33,7 @@ class DraftProposal:
     # by their names in build: the LM head (the selector projection before it releases only to the selector)
     NOGATE = frozenset({"lm_head"})
     CONV_GROUPS = 320  # the kernel projections' groups per (side, tap) (csrc dk_layout.cuh CONV_GROUPS)
-    # the projections run in 4-bit (NVFP4 weights quantized at load, NVFP4 activations): the activations' global scale
-    # per projection (the e4m3 block scales alone at 1)
-    ACT_GS = 1.0
-    # down's bands' chunks at most: its K chunks in 2 bands of 34, so that an SM's stages touch at most 2 M tiles of at
-    # most 6 split-K parts each
+    # down's bands' chunks at most: its own bound in place of DraftSchedule.MAX_BAND_CHUNKS (add_gemv's max_band)
     DOWN_BAND_CHUNKS = 34
 
     # Inputs per launch: the target's aux hidden states of the step's tokens, vLLM's device tensors of the step
@@ -71,7 +66,7 @@ class DraftProposal:
         window_left = window - 1
         assert self.n_splits <= ATT_MAX_SPLITS and math.ceil((window_left + QB) / self.n_splits) <= ATT_MAXK
 
-        self.fp4_weights = weights.quantized()  # the projections in NVFP4
+        self.projections = weights.projections()  # the GEMVs' bf16 weights, in place
         self.buffers()
         self.schedule = self.build(caches)
         self.tensors = self.schedule.finalize()
@@ -86,7 +81,7 @@ class DraftProposal:
         """One proposal on the step's StepArgs block (ArgBlocks.step)."""
         tensors = self.tensors
 
-        torch.ops.pear_deploy_blackwell_nvfp4_draft.run(
+        torch.ops.pear_deploy_blackwell_bf16_draft.run(
             tensors["instrs"],
             tensors["sm_off"],
             tensors["descs"],
@@ -133,8 +128,9 @@ class DraftProposal:
         self.xn_a = [buffer(QB, HID) for _ in range(num_layers)]
         self.xn_m = [buffer(QB, HID) for _ in range(num_layers)]
         self.hsel = buffer(NSTEP, RANK)
-        lm_k = 2 * self.weights.lm_weight.shape[1]
-        self.fp4_image = buffer(DraftSchedule.fp4_image_bytes(lm_k), dtype=torch.uint8)  # the LM head's NVFP4 B operand
+        lm_k = self.weights.lm_weight.shape[1]
+        # the LM head's bf16 B operand (its image)
+        self.image = buffer(DraftSchedule.image_bytes(lm_k), dtype=torch.uint8)
         self.topk_part = buffer(self.num_sms, NSTEP, TOPK, dtype=torch.int64)
         self.candidates = buffer(NSTEP, TOPK, dtype=torch.int64)
         self.unary_scores = buffer(NSTEP, TOPK, dtype=torch.float32)
@@ -143,13 +139,13 @@ class DraftProposal:
     def build(self, caches: list[torch.Tensor]) -> DraftSchedule:
         """The schedule of the whole proposal: the fc, the draft's layers, the LM head's candidates and the selector."""
         weights, schedule = self.weights, DraftSchedule(self.num_sms, self.device)
-        fp4 = self.fp4
+        bf16 = self.bf16
 
         def is_gated(name: str) -> bool:
             return name not in self.NOGATE
 
         ssq_ctx = self.ssq[0]
-        fc_ctr = schedule.add_gemv(**fp4("fc"), n=QB, bsrc=BSrc.AUX, epi=Epi.FC, b=[], e=[self.ctx, ssq_ctx])
+        fc_ctr = schedule.add_gemv(**bf16("fc"), n=QB, bsrc=BSrc.AUX, epi=Epi.FC, b=[], e=[self.ctx, ssq_ctx])
         schedule.add_prep()  # after the fc's B operand: layer 0 reads it
 
         down_ctr = NO_CTR  # the previous layer's down projection
@@ -158,7 +154,7 @@ class DraftProposal:
             x_in, ssq_in = (0, 0) if is_first else (self.x3[i - 1], self.ssq[2 * i])
             ssq2, ssq3 = self.ssq[1 + 2 * i], self.ssq[2 + 2 * i]
             a_kp_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.a_kp"),
+                **bf16(f"L{i}.a_kp"),
                 n=QB,
                 bsrc=BSrc.NORM,
                 epi=Epi.COEF,
@@ -170,7 +166,7 @@ class DraftProposal:
                 is_gated=is_gated("kp_a0" if is_first else "kp_a"),
             )
             qkv_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.qkv"),
+                **bf16(f"L{i}.qkv"),
                 n=NB,
                 bsrc=BSrc.QKV,
                 epi=Epi.QKV,
@@ -209,7 +205,7 @@ class DraftProposal:
                 dep=qkv_ctr,
             )
             o_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.o"),
+                **bf16(f"L{i}.o"),
                 n=QB,
                 bsrc=BSrc.COPY,
                 epi=Epi.RESID,
@@ -221,7 +217,7 @@ class DraftProposal:
                 is_gated=is_gated("o"),
             )
             m_kp_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.m_kp"),
+                **bf16(f"L{i}.m_kp"),
                 n=QB,
                 bsrc=BSrc.NORM,
                 epi=Epi.COEF,
@@ -231,9 +227,9 @@ class DraftProposal:
                 layer=i,
                 is_gated=is_gated("kp_m"),
             )
-            # (gate_up's rows in paired tiles: quantized so, DraftWeights.row_order)
+            # (gate_up's M tiles paired: 64 gate rows and the 64 up rows of the same outputs, read in place)
             gate_up_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.gate_up"),
+                **bf16(f"L{i}.gate_up"),
                 n=QB,
                 bsrc=BSrc.NORM_CONV,
                 epi=Epi.SILU,
@@ -243,9 +239,10 @@ class DraftProposal:
                 layer=i,
                 is_gated=is_gated("gate_up"),
                 xn=True,
+                paired=True,
             )
             down_ctr = schedule.add_gemv(
-                **fp4(f"L{i}.down"),
+                **bf16(f"L{i}.down"),
                 n=QB,
                 bsrc=BSrc.COPY,
                 epi=Epi.RESID,
@@ -260,16 +257,10 @@ class DraftProposal:
             )
 
         x_last, ssq_last = self.x3[-1], self.ssq[2 * self.n_layers]
-        lm_k = 2 * weights.lm_weight.shape[1]
-        quant_ctr = schedule.add_quant(
-            K=lm_k,
-            b=[x_last, ssq_last, weights.norm],
-            image=self.fp4_image,
-            gs=weights.lm_input_global_scale_inv,
-            dep=down_ctr,
-        )
+        lm_k = weights.lm_weight.shape[1]
+        image_ctr = schedule.add_image(K=lm_k, b=[x_last, ssq_last, weights.norm], image=self.image, dep=down_ctr)
         hsel_ctr = schedule.add_gemv(
-            **fp4("sel_proj"),
+            **bf16("sel_proj"),
             n=QB,
             bsrc=BSrc.FINAL,
             epi=Epi.BF16,
@@ -283,15 +274,12 @@ class DraftProposal:
             w=weights.lm_weight,
             K=lm_k,
             n=QB,
-            bsrc=BSrc.FP4,
+            bsrc=BSrc.IMAGE,
             epi=Epi.LOGITS,
             b=[x_last, ssq_last, weights.norm],
-            e=[self.topk_part, self.fp4_image],
+            e=[self.topk_part, self.image],
             dep=down_ctr,
-            dep2=quant_ctr,
-            sf=weights.lm_block_scales.view(torch.uint8),
-            alpha=weights.lm_alpha,
-            gs=weights.lm_input_global_scale_inv,
+            dep2=image_ctr,
             is_gated=is_gated("lm_head"),
         )
         schedule.add_select(
@@ -307,17 +295,11 @@ class DraftProposal:
 
         return schedule
 
-    def fp4(self, name: str) -> dict:
-        """add_gemv's weight arguments for projection `name` in NVFP4."""
-        fp4_weight: Fp4Weight = self.fp4_weights[name]
+    def bf16(self, name: str) -> dict:
+        """add_gemv's weight arguments for projection `name` (bf16 [rows, K] as vLLM holds it)."""
+        weight = self.projections[name]
 
-        return dict(
-            w=fp4_weight.codes,
-            K=fp4_weight.shape[1],
-            sf=fp4_weight.scales,
-            alpha=1.0 / (fp4_weight.global_scale * self.ACT_GS),
-            gs=self.ACT_GS,
-        )
+        return dict(w=weight, K=weight.shape[1])
 
     def topk_chunk(self, n: int) -> int:
         """FlashInfer's per-CTA chunk of a bf16 row of n values (RadixTopKMultiCTA, deterministic): its ties order."""

@@ -4,7 +4,7 @@ from pear.models.qwen3_5.cuda_extension import CudaExtension
 
 
 class BlackwellBf16Extension(CudaExtension):
-    """The decode megakernel of blackwell/bf16/csrc/ as torch.ops.pear_deploy_blackwell_bf16, built at first use."""
+    """The decode megakernel of blackwell/megakernel/bf16/csrc/ as torch.ops.pear_deploy_blackwell_bf16, built at first use."""
 
     OP_NAMESPACE = "pear_deploy_blackwell_bf16"
     # the variable of a test build's extra nvcc flags, e.g. -DMK_NEG_ACT=5, a numerical negative control

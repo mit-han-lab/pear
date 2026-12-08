@@ -7,18 +7,18 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedD
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum, register_backend
 
 from pear.models.qwen3_5.cuda_extension import CudaExtension
-from pear.models.qwen3_5.deploy.blackwell.bf16.draft.extension import BlackwellBf16DraftExtension
-from pear.models.qwen3_5.deploy.blackwell.bf16.draft.speculator import ProposalLaunch as Bf16ProposalLaunch
-from pear.models.qwen3_5.deploy.blackwell.bf16.runner import DecodeLaunch as Bf16DecodeLaunch
-from pear.models.qwen3_5.deploy.blackwell.common.gdn import (
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.extension import BlackwellBf16DraftExtension
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.draft.speculator import ProposalLaunch as Bf16ProposalLaunch
+from pear.models.qwen3_5.deploy.blackwell.megakernel.bf16.runner import DecodeLaunch as Bf16DecodeLaunch
+from pear.models.qwen3_5.deploy.blackwell.megakernel.common.gdn import (
     DeployGDNAttention,
     DeployGDNBackend,
     DeployGDNMetadataBuilder,
 )
-from pear.models.qwen3_5.deploy.blackwell.common.rope import RopeStaging
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.extension import BlackwellNvfp4DraftExtension
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch as Nvfp4ProposalLaunch
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.runner import DecodeLaunch as Nvfp4DecodeLaunch
+from pear.models.qwen3_5.deploy.blackwell.megakernel.common.rope import RopeStaging
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.extension import BlackwellNvfp4DraftExtension
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.draft.speculator import ProposalLaunch as Nvfp4ProposalLaunch
+from pear.models.qwen3_5.deploy.blackwell.megakernel.nvfp4.runner import DecodeLaunch as Nvfp4DecodeLaunch
 from pear.models.qwen3_5.deploy.gpu_backend import DeployGpuBackend, Nvfp4CheckpointMixin
 from pear.models.qwen3_5.gpu_generation import GpuGeneration
 
@@ -55,7 +55,7 @@ class BlackwellDeployGpuBackend(DeployGpuBackend):
 
 
 class BlackwellNvfp4DeployGpuBackend(Nvfp4CheckpointMixin, BlackwellDeployGpuBackend):
-    """The megakernel of ModelOpt's NVFP4 / FP8 export (blackwell/nvfp4/)."""
+    """The megakernel of ModelOpt's NVFP4 / FP8 export (blackwell/megakernel/nvfp4/)."""
 
     draft_extension = BlackwellNvfp4DraftExtension
     decode_launch = Nvfp4DecodeLaunch
@@ -64,7 +64,7 @@ class BlackwellNvfp4DeployGpuBackend(Nvfp4CheckpointMixin, BlackwellDeployGpuBac
 
 class BlackwellBf16DeployGpuBackend(BlackwellDeployGpuBackend):
     """The megakernel of the unquantized checkpoint in its own bf16, reading vLLM's bf16 weights in place
-    (blackwell/bf16/)."""
+    (blackwell/megakernel/bf16/)."""
 
     draft_extension = BlackwellBf16DraftExtension
     decode_launch = Bf16DecodeLaunch
