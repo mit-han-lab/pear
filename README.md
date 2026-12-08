@@ -44,10 +44,12 @@ PEAR evaluates with:
 PEAR deploys with:
 
 - A [model server](examples/models/qwen3_8_27b_pear/deploy/README.md): vLLM server on one GB300, RTX PRO 6000 or RTX 5090, with decode megakernels
+- [4xGB300 node serving](examples/models/qwen3_8_27b_pear/deploy/README.md#serve-a-node): four NUMA-bound TP=1 replicas on one node behind a prefix-aware router, with DFlash2 and an LMCache host KV tier
 - A [robot station](examples/models/qwen3_8_27b_pear/deploy/README.md#drive-a-robot): the agent loop that drives a YAM or an SO-101 robot
 
 ## News
 
+- [2026/12] PEAR now serves [Qwen3.8-27B-PEAR across one 4xGB300 node](examples/models/qwen3_8_27b_pear/deploy/README.md#serve-a-node) as four NUMA-bound TP=1 replicas behind a prefix-aware router with [DFlash2](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) speculative decoding and an [LMCache](https://github.com/LMCache/LMCache) host KV tier, reaching **56,682 tokens/s** on the NVFP4 model with an FP8 KV cache.
 - [2026/11] The model server now supports the [RTX PRO 6000](examples/models/qwen3_8_27b_pear/deploy/README.md#hardware), which holds the model's full 260k-token context on one GPU. With a megakernel, the NVFP4 model decodes at **264 tokens/s** with a bf16 KV cache and **276 tokens/s** with an FP8 KV cache.
 - [2026/11] PEAR now trains with [MTP speculative decoding](examples/models/qwen3_8_27b_pear/train/README.md#variables) by default, which makes **end-to-end training ~40% faster**.
 - [2026/11] We released a [DFlash2 checkpoint](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) for Qwen3.8-27B-PEAR. With it, the NVFP4 model decodes at **921 tokens/s** on one GB300 and **262 tokens/s** on one RTX 5090.
