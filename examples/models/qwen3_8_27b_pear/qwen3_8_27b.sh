@@ -38,7 +38,7 @@ if [ "${1:-}" = tinker ]; then
     MODEL_ARGS+=(tinker.load_checkpoint_path="$MODEL")
   fi
   MODEL_ROLLOUT_ARGS=()
-  MODEL_TRAINING_ARGS=()
+  MODEL_TRAINING_ARGS=(actor_rollout_ref.actor.optim.lr=1e-5)
   return
 fi
 MODEL=${MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}

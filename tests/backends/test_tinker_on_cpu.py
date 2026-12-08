@@ -47,7 +47,8 @@ def test_invalid_training_requests_fail_before_startup(tmp_path, monkeypatch, ov
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", [1, 2, 3])
-async def test_training_stages_share_the_curriculum_without_model_gpu_settings(tmp_path, monkeypatch, stage):
+@pytest.mark.parametrize("learning_rate", [None, 2e-6])
+async def test_training_stages_share_the_curriculum_without_model_gpu_settings(tmp_path, monkeypatch, stage, learning_rate):
     import json
     import os
     import subprocess
@@ -81,7 +82,7 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
         [
             "bash",
             str(model_dir / f"train/run_stage{stage}.sh"),
-            "actor_rollout_ref.actor.optim.lr=2e-6",
+            *([] if learning_rate is None else [f"actor_rollout_ref.actor.optim.lr={learning_rate}"]),
         ],
         env=env,
         check=True,
@@ -115,7 +116,8 @@ async def test_training_stages_share_the_curriculum_without_model_gpu_settings(t
     )
     assert recipe.model_name == metadata["MODEL_REPO"] + ":peft:262144"
     assert config.tinker.model_revision == metadata["MODEL_REVISION"]
-    assert recipe.learning_rate == 2e-6 and recipe.load_checkpoint_path == checkpoint
+    assert recipe.learning_rate == (1e-5 if learning_rate is None else learning_rate)
+    assert recipe.load_checkpoint_path == checkpoint
     assert recipe.normalize_advantages and recipe.loss_reduction == "token_mean"
     assert recipe.adam_kwargs == {
         "beta1": 0.9,
