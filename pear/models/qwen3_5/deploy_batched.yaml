@@ -1,0 +1,34 @@
+# @package _global_
+# What a batched deploy of a Qwen3.5 model on a datacenter Blackwell GPU sets on top of pear/configs/server.yaml: the
+# batched TP=1 kernels and their DFlash2 draft. A recipe of examples/models composes it with +qwen3_5=deploy_batched.
+speculative:  # a DFlash2 draft's block: the target's token and the draft's proposals
+  method: pear_dflash2  # the TP=1 kernels' DFlash2 speculator, which reads the target's anchors in place
+  num_speculative_tokens: 7
+  draft_sample_method: greedy  # the drafts the fused verifier checks
+  attention_backend: FLASH_ATTN  # the drafter's attention, whose caches the draft kernels write
+# the family's vLLM classes and patches for a batched deploy replica on datacenter Blackwell, with its DFlash2 drafter
+kernels: pear.models.qwen3_5.deploy.batched_deploy_kernels.Qwen3_5BatchedDeployKernels
+env:
+  VLLM_USE_V2_MODEL_RUNNER: "1"  # the runner the kernels hook into
+  VLLM_GDN_DECODE_KERNEL: cuda  # the Gated DeltaNet decode kernel under which the family's core verifies drafts
+  PEAR_ROLLOUT_FP32_MODULES: visual,A_log  # the weights kept in fp32: the vision tower and the Gated DeltaNet's A_log
+engine:
+  # the dtype of what a checkpoint leaves unquantized: embeddings, norms, the Gated DeltaNet's in_proj_a, in_proj_b and
+  # conv1d, the vision tower, the KV cache, the activations
+  dtype: bfloat16
+  max_model_len: 260096  # a session's 4096 prompt tokens and its 256000 response tokens
+  max_num_seqs: 512  # the requests of the widest decode graph
+  max_num_batched_tokens: 16384  # a prompt up to 16K in one prefill step, the budget of vLLM's server on a GB300
+  mamba_ssm_cache_dtype: float32  # the Gated DeltaNet's recurrent states, which the kernels read and write in fp32
+  override_generation_config: {temperature: 1.0, top_k: -1, top_p: 0.95, repetition_penalty: 1.0}
+  limit_mm_per_prompt: {image: 1016}  # the images of a full context: max_model_len over an image's tokens
+  # the thinking before the answer, which the APIs return apart from the answer: as reasoning, as thinking blocks
+  reasoning_parser: qwen3
+  attention_config: {backend: FLASHINFER}  # the backend the kernels register the target's attention as
+  mm_encoder_attn_backend: TORCH_SDPA  # FlashAttention takes no fp32 inputs: the vision tower's attention is SDPA
+  mm_device_do_normalize: false  # the processor normalizes the pixels on the CPU, as a training run's replicas do
+  hf_overrides: {head_dtype: bfloat16}  # the LM head and the residual stream in the model's bf16
+  compilation_config:
+    # a full graph per decode step, pieces between the attention and GDN cores else; the TP=1 backend sets its request
+    # and token grids in configure_server()
+    cudagraph_mode: FULL_AND_PIECEWISE

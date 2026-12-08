@@ -56,7 +56,8 @@ jobs:
         env:
           WORK_DIR: ${{ runner.temp }}/pear
         run: bash scripts/install.sh server
-      # the files the training environment's runners leave out: the server's test and the deploy kernels'
+      # the server's test on the server's own vLLM, which the training environment's runners run on theirs, and the
+      # megakernel deploy kernels', which they leave out
       - run: >-
           $RUNNER_TEMP/pear/envs/server/bin/python -m pytest tests/deploy/test_deploy_server_on_cpu.py
           tests/models/test_qwen3_5_deploy_kernels_on_cpu.py
