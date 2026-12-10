@@ -32,9 +32,11 @@ class NamedModules:
         "pear.agent_loop.agent_loop": "the agent loop's _target_",
     }
     # the robot station's, the model server's (with each family's deploy package) and the Claude Code session
-    # service's modules are their own environments' (the server's has the vLLM of scripts/install/server): the
-    # training environment lacks what they import
-    OWN_ENVIRONMENT_MODULE = re.compile(r"pear\.(deploy\.(station|server|harness\.claude_code)|models\.\w+\.deploy)\b")
+    # service's and Tinker backend's modules are their own environments': the training environment lacks what they
+    # import
+    OWN_ENVIRONMENT_MODULE = re.compile(
+        r"pear\.(deploy\.(station|server|harness\.claude_code)|models\.\w+\.deploy|backends\.tinker)\b"
+    )
     # interpreters that import at once: one per CPU of this process, at most 8. An import of verl with the
     # external modules takes a CPU and over 1 GB of memory
     IMPORT_WORKER_N = min(len(os.sched_getaffinity(0)), 8)

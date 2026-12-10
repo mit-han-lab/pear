@@ -18,12 +18,22 @@ cd "$ROOT"
 
 # ---- user-adjustable ----
 WORK_DIR=${WORK_DIR:?the directory scripts/install.sh built}
-GPU=${GPU:?gb300 | h100}
+BACKEND=${BACKEND:-verl}
 RUN=${RUN:?the run directory}
-TRAINER_NNODES=${TRAINER_NNODES:?the machines started as trainer}
-ROLLOUT_NNODES=${ROLLOUT_NNODES:?the machines started as rollout}
-SIM_NNODES=${SIM_NNODES:?the RoboDojo simulator machines}
-MODEL=${MODEL:?the model directory written from a checkpoint of stage 2}
+case "$BACKEND" in
+  verl)
+    GPU=${GPU:?gb300 | h100}
+    TRAINER_NNODES=${TRAINER_NNODES:?the machines started as trainer}
+    ROLLOUT_NNODES=${ROLLOUT_NNODES:?the machines started as rollout}
+    SIM_NNODES=${SIM_NNODES:?the RoboDojo simulator machines}
+    ;;
+  tinker) ;;
+  *)
+    echo "unknown BACKEND $BACKEND (verl | tinker)" >&2
+    exit 1
+    ;;
+esac
+MODEL=${MODEL:?the model directory or Tinker checkpoint from stage 2}
 # the model's file of examples/models (its arguments and sizes)
 MODEL_FILE=${MODEL_FILE:-$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
@@ -55,12 +65,20 @@ LOGGER=${LOGGER:-'["console","file","tensorboard"]'}
 MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 # the model on this GPU: its arguments, its sizes, its answer parser and its image tokens
 # shellcheck source=../qwen3_8_27b.sh
-source "$MODEL_FILE"
+if [ "$BACKEND" = tinker ]; then
+  source "$MODEL_FILE" tinker
+else
+  source "$MODEL_FILE"
+fi
 
 # ---- derived ----
 # the run's RoboDojo servers, a GPU of a simulator machine each, whose Apps, an episode each, cap RoboDojo's sessions
 # in flight
-ROBODOJO_SERVER_N=$((SIM_NNODES * GPUS_PER_NODE))
+if [ "$BACKEND" = tinker ]; then
+  ROBODOJO_SERVER_N=${ROBODOJO_SERVER_N:?the number of RoboDojo simulator GPUs}
+else
+  ROBODOJO_SERVER_N=$((SIM_NNODES * GPUS_PER_NODE))
+fi
 # pickup_align's 328 rows this many times next to libero_all's 2000: the dataloader draws about one of each
 PICKUP_ALIGN_REPEAT_N=6
 EPISODES=$ROOT/pear/envs/libero/configs/libero_all.json
@@ -92,8 +110,6 @@ DATA_ARGS=(
 )
 
 ROLLOUT_ARGS=(
-  actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES"
-  actor_rollout_ref.rollout.n_gpus_per_node="$GPUS_PER_NODE"
   actor_rollout_ref.rollout.n="$N"
   actor_rollout_ref.rollout.max_model_len="$MAX_MODEL_LEN"
   +actor_rollout_ref.rollout.limit_images="$LIMIT_IMAGES"
@@ -108,8 +124,6 @@ ACTOR_ARGS=(
 TRAINER_ARGS=(
   # the run directory: the config takes the workers' paths from it
   run_dir="$RUN_DIR"
-  trainer.n_gpus_per_node="$GPUS_PER_NODE"
-  trainer.nnodes="$TRAINER_NNODES"
   trainer.validation_data_dir="$RUN/val_dumps"
   trainer.total_training_steps="$STEPS"
   trainer.total_epochs="$EPOCHS"
@@ -126,14 +140,7 @@ TRAINER_ARGS=(
 
 # what the Ray workers read, next to the variables of pear/configs/base.yaml
 ENV_VAR=+ray_kwargs.ray_init.runtime_env.env_vars
-# the modules verl imports in every process, the driver's included: they register PEAR's vLLM replica under
-# rollout.name=vllm and the model's answer parser under rollout.multi_turn.format
-EXTERNAL_MODULES=pear.rollout.server,$MODEL_MODULES
 RAY_ARGS=(
-  "$ENV_VAR.VERL_USE_EXTERNAL_MODULES='$EXTERNAL_MODULES'"
-  # this tree's pear and verl; pear/utils/sitecustomize presizes each process's descriptor table
-  "$ENV_VAR.PYTHONPATH='$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC'"
-  "$ENV_VAR.VERL_FILE_LOGGER_PATH=$RUN/metrics_$START_TIME.jsonl"
   # LIBERO's servers (pear/envs/libero/configs/tool_config.yaml), one per slot the rollout machines offer as libero
   # (scripts/start_ray_node.sh), each a simulator process in LIBERO's environment, rendering on the CPU
   "$ENV_VAR.LIBERO_CONFIG_PATH=$WORK_DIR/envs/libero/etc/libero"
@@ -150,31 +157,55 @@ fi
 
 # ---- launch ----
 mkdir -p "$RUN"
-# the environment of a GPU machine's processes for the one this recipe starts on the head, which imports vLLM and
-# Triton: they compile into the machine's caches, as in a Ray worker
-# shellcheck source=../../../../scripts/gpu_process_variables.sh
-source "$ROOT/scripts/gpu_process_variables.sh" "$VERL_ENV"
 export RAY_ADDRESS=${RAY_ADDRESS:-auto}
 export PEAR_LOG_DIR
-export WANDB_DIR=$RUN
-export VERL_USE_EXTERNAL_MODULES=$EXTERNAL_MODULES
-export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC${PYTHONPATH:+:$PYTHONPATH}
-# verl: the launch goes on only with the checkout scripts/install.sh verl built, the upstream commit of
-# 3rdparty/verl/UPSTREAM with 3rdparty/verl/patches
-bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN/train.log"
-# next to the driver, the progress panel's non-interactive mode: a line per refresh into RUN/progress.log, the numbers
-# in RUN/progress.json
-python -m pear.monitor.progress_panel \
-  --target $((BATCH * N)) \
-  --group "$N" \
-  --run "$RUN" \
-  --json \
-  >> "$RUN/progress.log" 2>&1 &
-PROGRESS_PID=$!
-# it may have ended already
-trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
+if [ "$BACKEND" = tinker ]; then
+  TRAIN_PYTHON=${TINKER_ENV:-$WORK_DIR/envs/tinker}/bin/python
+  TRAIN_MODULE=pear.backends.tinker.main
+else
+  ROLLOUT_ARGS+=(
+    actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES"
+    actor_rollout_ref.rollout.n_gpus_per_node="$GPUS_PER_NODE"
+  )
+  TRAINER_ARGS+=(
+    trainer.n_gpus_per_node="$GPUS_PER_NODE"
+    trainer.nnodes="$TRAINER_NNODES"
+  )
+  # the modules verl imports in every process, the driver's included: they register PEAR's vLLM replica under
+  # rollout.name=vllm and the model's answer parser under rollout.multi_turn.format
+  EXTERNAL_MODULES=pear.rollout.server,$MODEL_MODULES
+  RAY_ARGS+=(
+    "$ENV_VAR.VERL_USE_EXTERNAL_MODULES='$EXTERNAL_MODULES'"
+    # this tree's pear and verl; pear/utils/sitecustomize presizes each process's descriptor table
+    "$ENV_VAR.PYTHONPATH='$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC'"
+    "$ENV_VAR.VERL_FILE_LOGGER_PATH=$RUN/metrics_$START_TIME.jsonl"
+  )
+  # the environment of a GPU machine's processes for the one this recipe starts on the head, which imports vLLM and
+  # Triton: they compile into the machine's caches, as in a Ray worker
+  # shellcheck source=../../../../scripts/gpu_process_variables.sh
+  source "$ROOT/scripts/gpu_process_variables.sh" "$VERL_ENV"
+  export WANDB_DIR=$RUN
+  export VERL_USE_EXTERNAL_MODULES=$EXTERNAL_MODULES
+  export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC${PYTHONPATH:+:$PYTHONPATH}
+  # verl: the launch goes on only with the checkout scripts/install.sh verl built, the upstream commit of
+  # 3rdparty/verl/UPSTREAM with 3rdparty/verl/patches
+  bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN/train.log"
+  # next to the driver, the progress panel's non-interactive mode: a line per refresh into RUN/progress.log, the numbers
+  # in RUN/progress.json
+  python -m pear.monitor.progress_panel \
+    --target $((BATCH * N)) \
+    --group "$N" \
+    --run "$RUN" \
+    --json \
+    >> "$RUN/progress.log" 2>&1 &
+  PROGRESS_PID=$!
+  # it may have ended already
+  trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
+  TRAIN_PYTHON=python
+  TRAIN_MODULE=pear.trainer.main
+fi
 # appended: a resumed run keeps one log
-python -m pear.trainer.main \
+"$TRAIN_PYTHON" -m "$TRAIN_MODULE" \
   "${DATA_ARGS[@]}" \
   "${MODEL_ARGS[@]}" \
   "${MODEL_ROLLOUT_ARGS[@]}" \
