@@ -1,4 +1,7 @@
+import json
 import os
+import subprocess
+import sys
 
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
@@ -40,6 +43,58 @@ class DeployConfig:
             return compose(config_name="server", overrides=["model=checkpoint", *overrides])
 
 
+class ServerArguments:
+    """DeployServer.parse_args over stand-ins for vLLM's server argument parser, in a process of its own: the server's
+    module imports vLLM's command-line modules, which set up the logging of the process that imports them."""
+
+    COMMON = "vllm.entrypoints.common.cli_args"  # where vLLM keeps its server argument parser
+    OPENAI = "vllm.entrypoints.openai.cli_args"  # where the server environment's older vLLM keeps it
+    # per environment the server runs in, the one of the two modules its vLLM has, which DeployServer.parse_args takes
+    # the parser from
+    LAYOUTS = {"training": COMMON, "server": OPENAI}
+    # the parse: [per layout whether vLLM has COMMON, the command line] in as JSON, per layout the arguments out as JSON
+    PROGRAM = """
+import argparse
+import json
+import sys
+import types
+
+from pear.deploy.server.main import DeployServer
+
+common, openai, has_common, options = json.loads(sys.argv[1])
+
+
+def stand_in(name):
+    module = types.ModuleType(name)
+    module.make_arg_parser = lambda parser: types.SimpleNamespace(
+        parse_args=lambda options: argparse.Namespace(options=options, parser=type(parser).__name__, made_by=name)
+    )
+    module.validate_parsed_serve_args = lambda args: setattr(args, "validated_by", name)
+    return module
+
+
+parsed = {}
+for layout, is_present in has_common.items():
+    # (None: the import of a module vLLM does not have raises ModuleNotFoundError)
+    sys.modules[common] = stand_in(common) if is_present else None
+    sys.modules[openai] = None if is_present else stand_in(openai)
+    parsed[layout] = vars(DeployServer.parse_args(options))
+print(json.dumps(parsed))
+"""
+
+    @classmethod
+    def parsed(cls, options: list[str]) -> dict[str, dict]:
+        """Per layout of LAYOUTS, what DeployServer.parse_args returns for a command line: the options it parsed, the
+        class of the parser it built, and the modules that made the parser and validated the arguments."""
+        has_common = {layout: module == cls.COMMON for layout, module in cls.LAYOUTS.items()}
+        payload = json.dumps([cls.COMMON, cls.OPENAI, has_common, options])
+        process = subprocess.run(
+            [sys.executable, "-c", cls.PROGRAM, payload], capture_output=True, text=True, check=True, cwd=REPO
+        )
+
+        return json.loads(process.stdout.splitlines()[-1])
+
+
 def test_the_server_names_the_deploy_worker_extension():
     # vLLM resolves the name in every worker process, as here
     assert resolve_obj_by_qualname(DeployServer.WORKER_EXTENSION) is DeployWorkerExtension
@@ -66,6 +121,17 @@ def test_the_options_become_vllm_s_command_line():
         "--seed",
         "0",
     ]
+
+
+def test_the_server_parses_its_command_line_with_the_parser_of_the_vllm_it_runs_on():
+    options = ["--port", "8001"]
+
+    parsed_arguments = ServerArguments.parsed(options)
+
+    assert parsed_arguments == {
+        layout: {"options": options, "parser": "FlexibleArgumentParser", "made_by": module, "validated_by": module}
+        for layout, module in ServerArguments.LAYOUTS.items()
+    }
 
 
 def test_a_draft_decodes_as_the_speculative_config_says():

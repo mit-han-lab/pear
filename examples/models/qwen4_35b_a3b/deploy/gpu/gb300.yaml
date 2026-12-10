@@ -1,0 +1,7 @@
+# @package _global_
+# The deploy server's engine arguments on one GB300, composed as +gpu=gb300.
+engine:
+  engram_config: {cpu_offload: false}  # the PLE table on the GPU
+  kv_cache_dtype: auto  # the model's bf16; fp8_e4m3: the cache as e4m3 at scale 1
+  # what the engine takes of the GPU: the decode megakernel's and its draft's buffers live outside it
+  gpu_memory_utilization: 0.85

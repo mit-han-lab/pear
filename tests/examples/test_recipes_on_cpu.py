@@ -2,18 +2,22 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from hydra.errors import MissingConfigException
 
 from repository import REPO
-from server_recipe import SERVER_RECIPE_DIR, ServerRecipeConfig
+from server_recipe import QWEN4_SERVER_RECIPE_DIR, SERVER_RECIPE_DIR, Qwen4ServerRecipeConfig, ServerRecipeConfig
 from waiting import Waiting
 
 # the general evaluation serves and scores with other programs: it is not one of the family recipes
 EVALUATION_RECIPES = sorted(set((REPO / "examples/eval").glob("eval_*.sh")) - {REPO / "examples/eval/eval_general.sh"})
 SERVER_GPUS = sorted(path.stem for path in (SERVER_RECIPE_DIR / "gpu").glob("*.yaml"))  # GPUs with engine arguments
 SERVER_KERNELS = "pear.models.qwen3_5.deploy.deploy_kernels.Qwen3_5DeployKernels"  # the family's deploy kernels
+# Qwen4-35B-A3B's server recipe: its GPUs with engine arguments and its family's deploy kernels
+QWEN4_SERVER_GPUS = sorted(path.stem for path in (QWEN4_SERVER_RECIPE_DIR / "gpu").glob("*.yaml"))
+QWEN4_SERVER_KERNELS = "pear.models.qwen4_moe.deploy.deploy_kernels.Qwen4MoeDeployKernels"
 # stand-ins on a machine without GPUs. For the general evaluation's serve: four GPUs, a training environment's Python
 # that names its packages' directory, and a vLLM server that records its process and stays. For its run, under client/:
 # replicas that answer and a wait that ends at once, and an evaluation environment's Python that writes its arguments
@@ -27,14 +31,17 @@ STAND_INS = {
     "client/env/bin/python": '#!/bin/sh\necho "$* HF_HUB_OFFLINE=$HF_HUB_OFFLINE'
     ' HF_HUB_DISABLE_TELEMETRY=$HF_HUB_DISABLE_TELEMETRY" >> "$CLIENT_LOG"\n',
     "envs/station/bin/python": '#!/bin/sh\necho "$*" >> "$STATION_LOG"\n',
-    # For the server's recipe, under server/, its work directory: the GPU's PCI bus, the CPUs next to it and a taskset,
-    # which write what they are asked, and a server environment's Python that names its packages' directory and writes
-    # its arguments and the switch of vLLM's usage report
+    # For the servers' recipes, under server/, their work directory: the GPU's PCI bus, the CPUs next to it and a
+    # taskset, which write what they are asked, and a Python of each environment a server runs in, which names its
+    # packages' directory and writes its arguments and the switch of vLLM's usage report
     "server/bin/nvidia-smi": "#!/bin/sh\necho 00000000:1B:00.0\n",
     "server/bin/cat": '#!/bin/sh\necho "cat $*" >> "$SERVER_LOG"\necho 0-7\n',
     "server/bin/taskset": '#!/bin/sh\necho "taskset $1 $2" >> "$SERVER_LOG"\nshift 2\nexec "$@"\n',
-    "server/envs/server/bin/python": '#!/bin/sh\n[ "$1" != -c ] || exec echo /nowhere\n'
-    'printf "%s\\n" "$@" "VLLM_NO_USAGE_STATS=$VLLM_NO_USAGE_STATS" >> "$SERVER_LOG"\n',
+    **{
+        f"server/envs/{environment}/bin/python": '#!/bin/sh\n[ "$1" != -c ] || exec echo /nowhere\n'
+        'printf "%s\\n" "$@" "VLLM_NO_USAGE_STATS=$VLLM_NO_USAGE_STATS" >> "$SERVER_LOG"\n'
+        for environment in ("server", "qwen4_server")
+    },
 }
 WAIT_S = 30  # for a replica to start or to end
 POLL_S = 0.1  # between two looks for a replica
@@ -246,3 +253,109 @@ def test_on_the_rtx_pro_6000_the_engine_takes_gb300s_window_on_the_models_kv_cac
 def test_a_gpu_without_engine_arguments_stops_the_server():
     with pytest.raises(MissingConfigException, match="gpu/a100"):
         ServerRecipeConfig.of("a100")
+
+
+@pytest.mark.usefixtures("stand_ins")
+def test_qwen4_s_server_recipe_serves_from_its_server_environment_on_its_gpu_s_cpus(tmp_path):
+    server_log = tmp_path / "server_log"
+    variables = {
+        "WORK_DIR": str(tmp_path / "server"),
+        "LOCAL_DIR": str(tmp_path / "local"),
+        "SERVER_LOG": str(server_log),
+    }
+    run = {"GPU": "gb300", "MODEL": "/model", "DRAFT": "/draft", "RUN": "/run"}
+
+    process = subprocess.run(
+        ["bash", "examples/models/qwen4_35b_a3b/deploy/run_server.sh", "engine.kv_cache_dtype=fp8_e4m3"],
+        env={"PATH": f"{tmp_path}/server/bin:{os.environ['PATH']}", **variables, **run},
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+
+    assert process.returncode == 0, process.stderr
+    calls = server_log.read_text().splitlines()
+    [run_dir] = [call for call in calls if call.startswith("hydra.run.dir=")]
+    assert run_dir.startswith("hydra.run.dir=/run/hydra/")
+    assert [call for call in calls if call != run_dir] == [
+        "cat /sys/bus/pci/devices/0000:1b:00.0/local_cpulist",
+        "taskset -c 0-7",
+        *("-m", "pear.deploy.server.main", "--config-dir", str(QWEN4_SERVER_RECIPE_DIR)),
+        *("+qwen4_moe=deploy", "+gpu=gb300", "model=/model", "draft=/draft"),
+        "+server={host: 0.0.0.0, port: 8000, served_model_name: qwen4_35b_a3b}",
+        "engine.kv_cache_dtype=fp8_e4m3",
+        "VLLM_NO_USAGE_STATS=1",
+    ]
+
+
+@pytest.mark.usefixtures("stand_ins")
+def test_qwen4_s_server_keeps_its_script_s_cpus_on_a_gpu_that_names_none(tmp_path):
+    # a GPU that is not a PCI device has no CPU list to read
+    server_log = tmp_path / "server_log"
+    (tmp_path / "server/bin/cat").write_text("#!/bin/sh\nexit 1\n")
+    variables = {
+        "WORK_DIR": str(tmp_path / "server"),
+        "LOCAL_DIR": str(tmp_path / "local"),
+        "SERVER_LOG": str(server_log),
+    }
+    run = {"GPU": "dgx_spark", "MODEL": "/model", "DRAFT": "/draft", "RUN": "/run"}
+
+    process = subprocess.run(
+        ["bash", "examples/models/qwen4_35b_a3b/deploy/run_server.sh"],
+        env={"PATH": f"{tmp_path}/server/bin:{os.environ['PATH']}", **variables, **run},
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+
+    assert process.returncode == 0, process.stderr
+    [taskset] = [call for call in server_log.read_text().splitlines() if call.startswith("taskset ")]
+    [allowed_cpus] = [
+        line.split()[1]
+        for line in Path("/proc/self/status").read_text().splitlines()
+        if line.startswith("Cpus_allowed_list:")
+    ]
+    assert taskset == f"taskset -c {allowed_cpus}"
+
+
+@pytest.mark.parametrize("gpu", QWEN4_SERVER_GPUS)
+def test_a_qwen4_gpu_s_engine_arguments_compose_with_the_family_s_deploy_config(gpu):
+    config = Qwen4ServerRecipeConfig.of(gpu)
+
+    assert config.model == "/model"
+    assert config.kernels == QWEN4_SERVER_KERNELS
+    assert config.engine.max_num_seqs == 1
+    assert config.engine.enable_prefix_caching  # the decode step binds the Mamba state slots of prefix caching
+    assert config.speculative.attention_backend == "TRITON_ATTN"
+
+
+def test_qwen4_on_the_rtx_5090_fits_its_window_with_an_fp8_kv_cache_and_its_tables_in_host_memory():
+    config = Qwen4ServerRecipeConfig.of("rtx5090")
+
+    assert config.engine.engram_config.cpu_offload
+    assert config.engine.kv_cache_dtype == "fp8_e4m3"
+    assert config.engine.max_model_len < Qwen4ServerRecipeConfig.of("dgx_spark").engine.max_model_len
+    assert config.engine.max_num_batched_tokens == 2048
+    assert config.engine.compilation_config.cudagraph_mode == "FULL_DECODE_ONLY"
+    assert config.engine.reasoning_parser == "qwen3"
+    assert set(config.env.PEAR_DEPLOY_MEMORY_PLAN.split(",")) == {"embed", "vision_host"}
+
+
+@pytest.mark.parametrize("gpu", ["rtxpro6000", "dgx_spark"])
+def test_qwen4_s_larger_gpus_keep_the_ple_table_on_the_gpu_and_the_model_s_kv_cache(gpu):
+    engine, gb300_engine = Qwen4ServerRecipeConfig.of(gpu).engine, Qwen4ServerRecipeConfig.of("gb300").engine
+
+    assert not engine.engram_config.cpu_offload and not gb300_engine.engram_config.cpu_offload
+    assert engine.kv_cache_dtype == gb300_engine.kv_cache_dtype == "auto"  # the model's bf16, unless overridden
+
+
+def test_qwen4_s_window_is_gb300_s_on_the_rtx_pro_6000_and_half_of_it_on_the_dgx_spark():
+    window = {gpu: Qwen4ServerRecipeConfig.of(gpu).engine.max_model_len for gpu in ("gb300", "rtxpro6000", "dgx_spark")}
+
+    assert window["rtxpro6000"] == window["gb300"]
+    assert 2 * window["dgx_spark"] == window["gb300"]
+
+
+def test_a_gpu_without_engine_arguments_stops_qwen4_s_server():
+    with pytest.raises(MissingConfigException, match="gpu/a100"):
+        Qwen4ServerRecipeConfig.of("a100")

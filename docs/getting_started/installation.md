@@ -5,8 +5,8 @@ it installs is pinned in the repository.
 
 ## Requirements
 
-- **GPU**: NVIDIA GB300, H100 or H200, with a driver for CUDA 13. The model server also runs on an RTX PRO 6000
-  or an RTX 5090; the robot station needs no GPU
+- **GPU**: NVIDIA GB300, H100 or H200, with a driver for CUDA 13. The model server also runs on an RTX PRO 6000,
+  an RTX 5090 or a DGX Spark; the robot station needs no GPU
 - **OS**: Linux on x86_64 or aarch64
 - **Tools**: bash 4.4 or newer, `git`, `curl`, `tar`, `patch`, `perl`, `gcc` and `g++`
 - **Network** while installing: PyPI, PyTorch's index, GitHub, conda-forge, the Hugging Face Hub and FlashInfer's
@@ -61,7 +61,8 @@ bash scripts/install.sh libero_run   # on a GPU node: finds the rest built, and 
 | `evalscope` | The environment and the datasets of the general benchmarks |
 | `numactl` | numactl, on a node that lacks it |
 | `station` | The robot station's environment, on the computer of its robot ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md#drive-a-robot)) |
-| `server` | The model server's environment, on the machine of its GPU ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md)) |
+| `server` | The model server's environment for Qwen3.8-27B-PEAR, on the machine of its GPU ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md)) |
+| `qwen4_server` | The model server's environment for Qwen4-35B-A3B, on the machine of its GPU ([Deploying Qwen4-35B-A3B](../../examples/models/qwen4_35b_a3b/deploy/README.md)) |
 | `claude_code` | The Claude Code session service's environment, beside the model server ([Deploying Qwen3.8-27B-PEAR](../../examples/models/qwen3_8_27b_pear/deploy/README.md#serve-through-claude-code)) |
 
 RoboDojo and RoboLab run Isaac Sim and need more setup. Their guides are coming soon.
