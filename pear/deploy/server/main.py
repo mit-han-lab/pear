@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from typing import Any
@@ -8,7 +9,6 @@ import hydra
 import uvloop
 from omegaconf import DictConfig, OmegaConf
 from vllm.entrypoints.openai.api_server import run_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from pear.models.kernels import DeployKernels
@@ -29,9 +29,7 @@ class DeployServer:
 
         options = ["--model", self.config.model, "--worker-extension-cls", self.WORKER_EXTENSION]
         options += self.command_line({**engine_args, **self.config.server})
-        args = make_arg_parser(FlexibleArgumentParser()).parse_args(options)
-        validate_parsed_serve_args(args)
-        uvloop.run(run_server(args))
+        uvloop.run(run_server(self.parse_args(options)))
 
     def engine_args(self) -> dict[str, Any]:
         """The engine's arguments: the config's, with speculative decoding when it names a draft."""
@@ -65,6 +63,21 @@ class DeployServer:
                 args += [f"--{name}", *map(str, value)]
             elif value is not None:
                 args += [f"--{name}", json.dumps(value) if isinstance(value, dict) else str(value)]
+
+        return args
+
+    @staticmethod
+    def parse_args(options: list[str]) -> argparse.Namespace:
+        """vLLM's validated server arguments of a command line."""
+        # vLLM's server argument parser lives in entrypoints.common, in the server environment's older vLLM in
+        # entrypoints.openai
+        try:
+            from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+        except ModuleNotFoundError:
+            from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+
+        args = make_arg_parser(FlexibleArgumentParser()).parse_args(options)
+        validate_parsed_serve_args(args)
 
         return args
 

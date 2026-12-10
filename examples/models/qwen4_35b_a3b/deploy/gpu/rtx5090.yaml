@@ -1,0 +1,14 @@
+# @package _global_
+# The deploy server's engine arguments on one RTX 5090 (32 GB), composed as +gpu=rtx5090.
+env:
+  # the embedding table and the vision encoder in pinned host memory (pear/models/qwen4_moe/deploy/memory_plan.py): the
+  # window below fits with them. vLLM loads the checkpoint's vision encoder though the deploy takes text requests
+  # only, and vision_host keeps its weights off the 32 GB
+  PEAR_DEPLOY_MEMORY_PLAN: embed,vision_host
+engine:
+  engram_config: {cpu_offload: true}  # the PLE table in host memory too
+  kv_cache_dtype: fp8_e4m3  # e4m3 at scale 1: a bf16 cache does not fit the window in 32 GB
+  max_model_len: 262144  # 256K: the FP8 window that fits beside the weights in 32 GB with headroom
+  # prefill chunks of 2048 tokens: keeps prefill activation peak and draft sliding-window pages bounded in 32 GB
+  max_num_batched_tokens: 2048
+  gpu_memory_utilization: 0.97  # what the engine takes of the GPU: the megakernel's buffers fit in the rest

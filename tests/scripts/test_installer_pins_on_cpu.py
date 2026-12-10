@@ -12,6 +12,7 @@ INSTALL_DIR = REPO / "scripts/install"
 ENVIRONMENT_DIRS = {
     "verl": INSTALL_DIR / "verl",
     "server": INSTALL_DIR / "server",
+    "qwen4_server": INSTALL_DIR / "qwen4_server",
     "libero": INSTALL_DIR / "sim/libero",
     "libero_plus": INSTALL_DIR / "sim/libero_plus",
     "libero_pro": INSTALL_DIR / "sim/libero_pro",
@@ -27,6 +28,7 @@ ENVIRONMENT_BY_EXTRA = {
     **{environment: environment for environment in ENVIRONMENTS},
     "verl_gpu": "verl",
     "verl_jit_cache": "verl",
+    "qwen4_server_jit_cache": "qwen4_server",
 }
 # FlashInfer's prebuilt JIT modules of a GB300: the package that names them and those of the GB300's architectures
 JIT_CACHE_PACKAGES = ("flashinfer-jit-cache", "flashinfer-jit-cache-sm100a", "flashinfer-jit-cache-sm103a")
@@ -37,7 +39,11 @@ JIT_CACHE_PIN = re.compile(r"(?m)^(flashinfer-jit-cache[\w-]*)==(\S+) ; (.+)$")
 EXTRAS = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["optional-dependencies"]
 # what indexes that publish no hashes carry: FlashInfer's own, the one place that has flashinfer-cubin at this version,
 # and vLLM's index of a commit's wheels
-PINS_WITHOUT_HASH = {"verl": {"flashinfer-cubin", "vllm"}, "server": {"flashinfer-cubin"}}
+PINS_WITHOUT_HASH = {
+    "verl": {"flashinfer-cubin", "vllm"},
+    "server": {"flashinfer-cubin"},
+    "qwen4_server": {"flashinfer-cubin", "vllm"},
+}
 # the versions and commits of the installation, by name (scripts/install/versions.env)
 VERSION_BY_NAME = dict(
     line.split("=", 1)
@@ -109,22 +115,32 @@ def test_every_package_of_an_extra_is_pinned_in_the_environment_it_is_installed_
     assert package_names <= set(PinFile.of_environment(environment))
 
 
-def test_flashinfer_s_kernels_are_pinned_at_flashinfer_s_version():
+@pytest.mark.parametrize("environment", ["verl", "server", "qwen4_server"])
+def test_flashinfer_s_kernels_are_pinned_at_flashinfer_s_version(environment):
     # FlashInfer does not import with precompiled kernels (flashinfer-cubin) of another version than its own
-    versions = PinFile.of_environment("verl")
+    versions = PinFile.of_environment(environment)
 
     assert versions["flashinfer-cubin"] == versions["flashinfer-python"]
 
 
-def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_their_index_s_cuda_build_on_a_gb300_only():
+@pytest.mark.parametrize(
+    ("environment", "extra", "cuda_tag_var"),
+    [
+        ("verl", "verl_jit_cache", "FLASHINFER_JIT_CACHE_CUDA_TAG"),
+        ("qwen4_server", "qwen4_server_jit_cache", "QWEN4_SERVER_JIT_CACHE_CUDA_TAG"),
+    ],
+)
+def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_their_index_s_cuda_build_on_a_gb300_only(
+    environment, extra, cuda_tag_var
+):
     # FlashInfer's index files the modules under the CUDA build's tag; x86_64 machines build them at first use
-    cuda_tag = re.search(r"(?m)^FLASHINFER_JIT_CACHE_CUDA_TAG=(\S+)$", (INSTALL_DIR / "versions.env").read_text())[1]
-    flashinfer_version = PinFile.of_environment("verl")["flashinfer-python"]
+    cuda_tag = VERSION_BY_NAME[cuda_tag_var]
+    flashinfer_version = PinFile.of_environment(environment)["flashinfer-python"]
 
-    pins = JIT_CACHE_PIN.findall((ENVIRONMENT_DIRS["verl"] / "constraints.in").read_text())
+    pins = JIT_CACHE_PIN.findall((ENVIRONMENT_DIRS[environment] / "constraints.in").read_text())
 
     assert pins == [(package, f"{flashinfer_version}+{cuda_tag}", AARCH64_MARKER) for package in JIT_CACHE_PACKAGES]
-    assert EXTRAS["verl_jit_cache"] == [f"{package}; {AARCH64_MARKER}" for package in JIT_CACHE_PACKAGES]
+    assert EXTRAS[extra] == [f"{package}; {AARCH64_MARKER}" for package in JIT_CACHE_PACKAGES]
 
 
 @pytest.mark.parametrize("package", ["ray", "numpy"])
@@ -142,10 +158,14 @@ def test_the_two_conda_prefixes_share_one_list_and_differ_in_two_packages():
     assert not common_names & (mesa_names | imagemagick_names)
 
 
-def test_the_training_environment_pins_vllm_s_wheel_of_the_commit_its_index_serves():
-    pinned_label = VLLM_COMMIT_LABEL.search((ENVIRONMENT_DIRS["verl"] / "constraints.in").read_text())[1]
+@pytest.mark.parametrize(
+    ("environment", "commit_var"),
+    [("verl", "VLLM_COMMIT"), ("qwen4_server", "QWEN4_SERVER_VLLM_COMMIT")],
+)
+def test_an_environment_on_vllm_main_pins_the_wheel_of_the_commit_its_index_serves(environment, commit_var):
+    pinned_label = VLLM_COMMIT_LABEL.search((ENVIRONMENT_DIRS[environment] / "constraints.in").read_text())[1]
 
-    assert VERSION_BY_NAME["VLLM_COMMIT"].startswith(pinned_label)
+    assert VERSION_BY_NAME[commit_var].startswith(pinned_label)
 
 
 def test_veomni_is_installed_at_the_commit_verl_pins_it_at():

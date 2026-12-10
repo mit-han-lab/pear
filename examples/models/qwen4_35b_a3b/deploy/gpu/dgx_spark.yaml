@@ -1,0 +1,7 @@
+# @package _global_
+# The deploy server's engine arguments on one DGX Spark (128 GB shared with the host), composed as +gpu=dgx_spark.
+engine:
+  engram_config: {cpu_offload: false}  # the PLE table on the GPU
+  kv_cache_dtype: auto  # the model's bf16; with fp8_e4m3, engine.max_model_len=1046528 (~1M) fits too
+  max_model_len: 523264  # 511 x 1,024 (half of 1,046,528): the bf16 window that fits with ~2x headroom at 0.58 of 128 GB
+  gpu_memory_utilization: 0.58  # what the engine takes of the memory: the rest is the host's and the megakernel's

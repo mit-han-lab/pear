@@ -69,6 +69,20 @@ server = [
     "nvidia-cuda-crt", "nvidia-nvvm", "nvidia-cuda-cccl", "nvidia-cuda-profiler-api", "flashinfer-cubin", "ninja",
     "pytest",
 ]
+# Qwen4's model server (pear/deploy/server with pear/models/qwen4_moe): vLLM main with the torch and FlashInfer it
+# brings, Hydra and uvloop, the CUDA compiler and headers next to FlashInfer's precompiled kernels, and the tests;
+# installed at the versions of scripts/install/qwen4_server
+qwen4_server = [
+    "vllm", "torch", "flashinfer-python", "numpy", "hydra-core", "omegaconf", "uvloop", "nvidia-cuda-nvcc",
+    "nvidia-cuda-crt", "nvidia-nvvm", "nvidia-cuda-cccl", "nvidia-cuda-profiler-api", "flashinfer-cubin", "ninja",
+    "pytest",
+]
+# and on a GB300 (aarch64), FlashInfer's prebuilt JIT modules at the Qwen4 server's FlashInfer version
+qwen4_server_jit_cache = [
+    "flashinfer-jit-cache; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm100a; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm103a; platform_machine == 'aarch64'",
+]
 # the Claude Code session service (pear/deploy/harness/claude_code), on the machine of the model server: the Agent SDK
 # with the Claude Code CLI its wheel carries, the service's web server and config, the parser of the model server's
 # metrics, the pictures its token counts carry, and the tests
