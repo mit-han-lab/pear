@@ -54,6 +54,17 @@ def load_config(overrides: list[str]):
         raise ValueError("Tinker training requires actor.ppo_mini_batch_size to equal data.train_batch_size")
     if config.trainer.val_only:
         raise ValueError("The Tinker training entry point does not support trainer.val_only=true")
+    if config.trainer.val_before_train:
+        raise ValueError("The Tinker training entry point does not support trainer.val_before_train=true")
+    if config.trainer.test_freq > 0:
+        raise ValueError("The Tinker training entry point does not support a positive trainer.test_freq")
+    if config.trainer.get("resume_mode", "auto") != "auto":
+        raise ValueError("Tinker training requires trainer.resume_mode=auto. Start in a fresh directory for a new run.")
+    if config.trainer.get("resume_from_path") is not None:
+        raise ValueError(
+            "Tinker training does not support trainer.resume_from_path. "
+            "To start from weights, set MODEL and use a fresh checkpoint directory."
+        )
     os.environ.update(OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True))
     return config
 

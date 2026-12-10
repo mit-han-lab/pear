@@ -11,6 +11,11 @@ pytest.importorskip("tinker_cookbook")
     [
         ("actor_rollout_ref.rollout.n=1", "at least two rollouts"),
         ("trainer.val_only=true", "does not support trainer.val_only"),
+        ("trainer.val_before_train=true", "does not support trainer.val_before_train"),
+        ("trainer.test_freq=1", "positive trainer.test_freq"),
+        ("trainer.resume_mode=disable", "requires trainer.resume_mode=auto"),
+        ("trainer.resume_mode=resume_path", "requires trainer.resume_mode=auto"),
+        ("trainer.resume_from_path=/checkpoint", "does not support trainer.resume_from_path"),
         ("algorithm.adv_estimator=grpo_length_penalty", "requires algorithm.adv_estimator=grpo"),
         ("actor_rollout_ref.actor.entropy_coeff=0.2", "requires actor.entropy_coeff=0"),
         ("actor_rollout_ref.actor.use_kl_loss=true", "requires actor.use_kl_loss=false"),
@@ -44,12 +49,15 @@ def test_invalid_training_requests_fail_before_startup(tmp_path, monkeypatch, ov
     with pytest.raises(ValueError, match=message):
         backend.main()
     runtime.assert_not_called()
+    assert not (tmp_path / "run").exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", [1, 2, 3])
 @pytest.mark.parametrize("learning_rate", [None, 2e-6])
-async def test_training_stages_share_the_curriculum_without_model_gpu_settings(tmp_path, monkeypatch, stage, learning_rate):
+async def test_training_stages_share_the_curriculum_without_model_gpu_settings(
+    tmp_path, monkeypatch, stage, learning_rate
+):
     import json
     import os
     import subprocess
