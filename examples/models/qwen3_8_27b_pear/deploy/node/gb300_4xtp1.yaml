@@ -1,0 +1,65 @@
+# Qwen3.8-27B served by four TP=1 replicas on one 4xGB300 node, behind the prefix-aware router: each replica runs on
+# the Grace cores of its GPU's PCIe root, with its memory, its LMCache server's tier included, bound to their NUMA node.
+# what the node sets of the router's config (pear/configs/router.yaml), over its defaults
+router:
+  host: 0.0.0.0
+  port: 8080  # where the clients reach the node, unless the launcher's --port names another
+  # a replica is full at the requests its engine runs at once
+  policy:
+    max_running_requests: ${engine.max_num_seqs}
+  # the router's picture of a replica's HBM and Grace host tiers, sized once the engines serve: the tokens of the
+  # smallest's HBM KV cache, and those a replica's LMCache tier holds, in units of the router's key
+  tier_sizes:
+    units_per_token: 5  # characters of a prompt's key per token of the engine's, an estimate of the node's traffic
+    # bytes of an LMCache tier per token it holds, an estimate for an FP8 KV cache: the full attention layers' keys and
+    # values, and a block's share of the Gated DeltaNet states kept at its boundary
+    host_bytes_per_token: 131072
+# one per GPU in PCI bus order: its cores, the NUMA node of its memory and its engine's port on the loopback address
+replicas:
+  - {gpu: 0, cpus: 0-35, numa_node: 0, port: 8000}
+  - {gpu: 1, cpus: 36-71, numa_node: 0, port: 8001}
+  - {gpu: 2, cpus: 72-107, numa_node: 1, port: 8002}
+  - {gpu: 3, cpus: 108-143, numa_node: 1, port: 8003}
+# Each replica's LMCache server (pear/deploy/router/lmcache.py), which the launcher starts before the replica's engine,
+# on the replica's cores: its tier, pinned on the replica's NUMA node, keeps the KV cache blocks and the Gated DeltaNet
+# states of the prefixes the engine computes, and loads back one a later request finds there and no longer in the GPU's
+# cache.
+lmcache:
+  enable: true
+  # GB of a replica's tier: the tiers of the two replicas on a NUMA node, and the free memory a server leaves beside
+  # its own, fit that node's memory
+  l1_size_gb: 96
+  # what a replica's command takes behind its server, ${replica.kv_transfer_config} the JSON of vLLM's connector to it
+  engine_arguments:
+    - +engine.kv_transfer_config='${replica.kv_transfer_config}'
+    # the KV cache allocated whole as the engine sizes it: the server maps it over CUDA IPC
+    - +engine.enable_extensible_kv_cache=false
+    # every block boundary's Gated DeltaNet state stays cached, decode's too: a session's next turn resumes after the
+    # previous answer. None is vLLM's command line's null
+    - +engine.prefix_cache_retention_interval=None
+# Each replica's engine, started by pear/deploy/router/node_launcher.py from the repository's root, with
+# ${replica.index}, ${replica.host} and ${replica.port} filled per replica: it inherits run_node_server.sh's
+# GPU process variables and single-threaded OpenMP/MKL settings, and runs the deploy server with the family's batched
+# TP=1 kernels and its draft and verify graphs.
+engine:
+  start_timeout_s: 1800  # seconds a replica has to load its weights, capture its graphs and answer /health
+  max_num_seqs: 64  # requests each replica's engine runs at once
+  env: {}  # each replica's environment variables, over the launcher's own
+  command:
+    - ${oc.env:VERL_ENV,${oc.env:WORK_DIR}/envs/verl}/bin/python
+    - -m
+    - pear.deploy.server.main
+    - --config-dir=examples/models/qwen3_8_27b_pear/deploy
+    - +qwen3_5=deploy_batched
+    - +gpu=gb300
+    - model=${oc.env:MODEL}
+    - draft=${oc.env:DRAFT,${oc.env:WORK_DIR}/models/Qwen3.8-27B-PEAR-DFlash2}
+    - engine.gpu_memory_utilization=0.95
+    - +engine.kv_cache_dtype=${oc.env:KV_DTYPE}
+    - hydra.run.dir=${oc.env:RUN}/replica${replica.index}
+    - +server.host=${replica.host}
+    - +server.port=${replica.port}
+    - +server.served_model_name=qwen3_8_27b
+    # each response's usage counts the prompt's cached tokens
+    - +server.enable_prompt_tokens_details=true
+    - engine.max_num_seqs=${engine.max_num_seqs}

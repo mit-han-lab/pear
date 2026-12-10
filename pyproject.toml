@@ -15,10 +15,12 @@ dependencies = []
 [project.optional-dependencies]
 # the training and rollout environment, next to the requirements.txt of the patched verl checkout: the GPU stack, cupy
 # (verl's NCCL weight sync), flash-linear-attention (Ulysses on Qwen3.5), aiohttp (the LMCache clear hook),
-# qwen-vl-utils (the agent loop's images) and the tests
+# qwen-vl-utils (the agent loop's images), what the node router and its launcher (pear/deploy/router) import besides
+# aiohttp, its multidict and yarl, uvloop, the parser of the engines' metrics (prometheus-client), psutil and NVML
+# (nvidia-ml-py) for a replica's GPU process, pyyaml for the placement manifest, and the tests
 verl = [
     "torch", "torchvision", "torchaudio", "vllm", "cupy-cuda13x", "flash-linear-attention", "aiohttp", "qwen-vl-utils",
-    "pytest", "pytest-asyncio",
+    "multidict", "yarl", "uvloop", "prometheus-client", "psutil", "nvidia-ml-py", "pyyaml", "pytest", "pytest-asyncio",
 ]
 # what a GPU machine adds to it: the CUDA compiler with its headers, FlashInfer's precompiled kernels, and the tools
 # of the source builds (without ninja a build compiles one file at a time)
@@ -78,10 +80,11 @@ claude_code = ["claude-agent-sdk", "aiohttp", "hydra-core", "prometheus-client",
 [project.scripts]
 pear-station = "pear.deploy.station.cli:main"
 
-# vLLM loads these first in each of its processes: the model of the rollout kernels rollout.kernels names, registered
+# vLLM loads these first in each of its processes: the model of the rollout or TP=1 deploy kernels, registered
 # before vLLM resolves it
 [project.entry-points."vllm.general_plugins"]
 pear_qwen3_5_kernels = "pear.models.qwen3_5.rollout.rollout_kernels:Qwen3_5RolloutKernels.register"
+pear_qwen3_5_batched_deploy_kernels = "pear.models.qwen3_5.deploy.batched_deploy_kernels:Qwen3_5BatchedDeployKernels.register"
 
 [tool.setuptools.packages.find]
 include = ["pear*"]
@@ -92,7 +95,7 @@ exclude = ["pear.deploy.station.gui.page*"]  # the page's sources and what npm i
 # and inotify shim, the rollout's and the server's kernels' CUDA sources and utils/sitecustomize/ (no package: examples/
 # put it on the path); of the robot station, the page's bundle, the video's fonts and the SO-101's description
 pear = [
-    "**/*.md", "**/*.yaml", "**/*.json", "**/*.sh", "**/*.c", "**/*.cu", "**/*.cuh",
+    "**/*.md", "**/*.yaml", "**/*.json", "**/*.sh", "**/*.c", "**/*.cpp", "**/*.cu", "**/*.cuh",
     "utils/sitecustomize/sitecustomize.py", "deploy/station/gui/static/**", "deploy/station/records/video/fonts/*",
     "deploy/station/control/robots/so101/description/*",
 ]

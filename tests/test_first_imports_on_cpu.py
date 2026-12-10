@@ -13,13 +13,16 @@ from repository import REPO, Repository
 
 class NamedModules:
     """The modules of pear that something names by a string: the class paths of the shipped configs, the recipes, the
-    model's file and pear's own code, the entry points of pyproject.toml and what python -m runs. A process imports
-    one of them before every other module of pear."""
+    model's file and pear's own code, the entry points of pyproject.toml and what python -m runs, in a recipe or in a
+    command of the documentation: a process imports one of them before every other module of pear."""
 
     DOTTED_NAME = re.compile(r"(?<![\w./-])pear(?:\.[A-Za-z_]\w*)+")  # pear.a.b, with or without a class after it
     FILE_PATH = re.compile(r"(?<![\w.-])pear(?:/[A-Za-z_]\w*)+\.py\b")  # pear/a/b.py
     # the files whose text names modules: the configs, the recipes with the model's file, the scripts
     TEXT_GLOBS = ("pear/**/*.yaml", "examples/**/*.yaml", "examples/**/*.sh", "scripts/**/*.sh", "tests/*.sh")
+    # the documents whose commands a reader runs, and the module such a command runs
+    DOCUMENT_GLOBS = ("README.md", "docs/**/*.md", "examples/**/*.md")
+    MODULE_COMMAND = re.compile(r"python -m (pear(?:\.[A-Za-z_]\w*)+)")
     # a recipe's line with the modules verl imports at its own import, and the model file's part of it
     EXTERNAL_MODULES_LINE = re.compile(r"^EXTERNAL_MODULES=(\S+)$", re.MULTILINE)
     MODEL_MODULES_LINE = re.compile(r"^MODEL_MODULES=(\S+)$", re.MULTILINE)
@@ -35,6 +38,13 @@ class NamedModules:
     # service's modules are their own environments' (the server's has the vLLM of scripts/install/server): the
     # training environment lacks what they import
     OWN_ENVIRONMENT_MODULE = re.compile(r"pear\.(deploy\.(station|server|harness\.claude_code)|models\.\w+\.deploy)\b")
+    # but for those of them that run on the training environment's vLLM: the model server's own modules, on either
+    # vLLM, and a family's TP=1 deploy kernels
+    TRAINING_ENVIRONMENT_MODULES = (
+        "pear.deploy.server",
+        "pear.models.qwen3_5.deploy.batched_deploy_kernels",
+        "pear.models.qwen3_5.deploy.blackwell.batched",
+    )
     # interpreters that import at once: one per CPU of this process, at most 8. An import of verl with the
     # external modules takes a CPU and over 1 GB of memory
     IMPORT_WORKER_N = min(len(os.sched_getaffinity(0)), 8)
@@ -49,6 +59,9 @@ class NamedModules:
                 code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
                 modules |= {cls.module_of(name) for name in cls.DOTTED_NAME.findall(code)}
                 modules |= {cls.module_of(name[:-3].replace("/", ".")) for name in cls.FILE_PATH.findall(code)}
+        for glob in cls.DOCUMENT_GLOBS:
+            for path in Repository.files(glob):
+                modules |= {cls.module_of(name) for name in cls.MODULE_COMMAND.findall(path.read_text())}
         project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
         for entries in project.get("entry-points", {}).values():
             modules |= {cls.module_of(target.split(":")[0]) for target in entries.values()}
@@ -59,7 +72,11 @@ class NamedModules:
                     if cls.DOTTED_NAME.fullmatch(node.value):
                         modules.add(cls.module_of(node.value))
 
-        return sorted(module for module in modules - {None} if not cls.OWN_ENVIRONMENT_MODULE.match(module))
+        return sorted(
+            module
+            for module in modules - {None}
+            if module.startswith(cls.TRAINING_ENVIRONMENT_MODULES) or not cls.OWN_ENVIRONMENT_MODULE.match(module)
+        )
 
     @staticmethod
     def module_of(name: str) -> str | None:
@@ -123,13 +140,21 @@ def test_the_recipes_name_the_modules_verl_imports_with_itself():
 def test_the_named_modules_include_what_starts_a_process():
     modules = NamedModules.all()
 
-    # what python -m runs in the recipes and the installer, the vLLM plugin, the class vLLM resolves in a worker
+    # what python -m runs in the recipes, the installer and the documentation, the vLLM plugin, the classes vLLM
+    # resolves in a worker, and the kernels and the backends a config or a kernels' class names by class path
     for module in (
         "pear.trainer.main",
         "pear.eval.embodied",
         "pear.sim.checker",
         "pear.models.qwen3_5.rollout.rollout_kernels",
         "pear.rollout.worker_extension",
+        "pear.deploy.server.main",
+        "pear.deploy.server.worker_extension",
+        "pear.models.qwen3_5.deploy.batched_deploy_kernels",
+        "pear.models.qwen3_5.deploy.blackwell.batched.gpu_backend",
+        "pear.deploy.router.main",
+        "pear.deploy.router.node_launcher",
+        "pear.deploy.router.verify_numa",
     ):
         assert module in modules
 

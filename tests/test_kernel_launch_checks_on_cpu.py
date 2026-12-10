@@ -2,8 +2,13 @@ import re
 
 from repository import REPO, Repository
 
-# the rollout's CUDA sources: its kernels for the Blackwell and Hopper replicas
-CUDA_SOURCES = ("pear/models/qwen3_5/rollout/**/*.cu", "pear/models/qwen3_5/rollout/**/*.cuh")
+# the rollout's and batched deploy's CUDA sources: the kernels for the Blackwell and Hopper replicas
+CUDA_SOURCES = (
+    "pear/models/qwen3_5/rollout/**/*.cu",
+    "pear/models/qwen3_5/rollout/**/*.cuh",
+    "pear/models/qwen3_5/deploy/blackwell/batched/**/*.cu",
+    "pear/models/qwen3_5/deploy/blackwell/batched/**/*.cuh",
+)
 UNCHECKED = "// unchecked"  # the mark at the end of a planted launch's line that the checks must find
 # every case the checks tell apart, as PyTorch's test_kernel_launch_checks.py tests its own checker: launches with and
 # without their check, a configuration with template arguments, arguments over lines with a lambda, a macro, an if /

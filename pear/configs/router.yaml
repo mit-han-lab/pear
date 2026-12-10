@@ -1,0 +1,29 @@
+# The config of `python -m pear.deploy.router.main`: the prefix-aware router of a node's replicas. A node's launcher
+# (pear/deploy/router/node_launcher.py) writes the one its router runs from: these defaults under the node config's
+# router section, with the replicas' addresses.
+host: 127.0.0.1  # the address the router listens on
+port: 8080  # its port, where the clients reach the node
+backlog: 2048  # pending connections its listener accepts
+replica_urls: ???  # the replicas' HTTP origins, in the replicas' order
+proxy: {}  # the proxy's transport limits by ProxyConfig's fields, over their defaults
+# the blocks of the router's picture of each replica's two cache tiers, and the costs and limits it routes by. A unit is
+# a character of the key the proxy makes of a request's prompt or messages.
+policy:
+  block_units: 256  # units of a prefix block, the grain of the router's picture of a replica's cache
+  # blocks a replica's HBM prefix cache holds, its running requests' included, before it drops the least recently
+  # released
+  hbm_blocks: 65536
+  # the engine's KV cache usage past which the router sizes a replica's HBM, at most hbm_blocks, as the blocks of the
+  # requests that stream output over that usage: a prompt block's pages vary with its length and the KV layout; 1: never
+  calibration_kv_usage: 0.5
+  # blocks its host tier holds before it drops the least recently used, those asked for once first: a copy of each
+  # block the replica serves, kept whether or not HBM still holds it; 0: no host tier
+  host_blocks: 262144
+  promote_cost: 0.1  # the prefill cost of a unit promoted from the host tier, against one computed again
+  running_weight: 0.5  # the cost of a replica at max_running_requests, in prefills of max_pending_prefill_units
+  kv_weight: 0.25  # the cost of a replica with its KV cache full, in the same prefills
+  # the limits past which a replica takes no request while another has room
+  max_running_requests: 512
+  max_pending_prefill_units: 262144
+  max_kv_usage: 0.95
+  max_request_spread: 4  # requests a replica may run more than the least loaded one before it takes no request

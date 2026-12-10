@@ -1,7 +1,8 @@
 # Deploying Qwen3.8-27B-PEAR
 
 `run_server.sh` serves [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), or a model PEAR trained from it, with
-vLLM on one GPU, and `run_station.sh` lets it drive a YAM or an SO-101 robot from the operator's page.
+vLLM on one GPU for a single session, `run_node_server.sh` serves concurrent sessions across a 4xGB300 node, and
+`run_station.sh` lets it drive a YAM or an SO-101 robot from the operator's page.
 
 ## Hardware
 
@@ -26,6 +27,91 @@ bash examples/models/qwen3_8_27b_pear/deploy/run_server.sh           # [engine.k
 ```
 
 The server answers at `http://<host>:8000/v1` under the name `qwen3_8_27b`.
+
+## Serve a Node
+
+`run_node_server.sh` serves the model to many concurrent sessions across all four GPUs of one 4xGB300 node: four
+NUMA-isolated TP=1 replicas, each with a [DFlash2 draft](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2)
+and an [LMCache](https://github.com/LMCache/LMCache) host KV tier, behind one prefix-aware router.
+
+`node/gb300_4xtp1.yaml` gives each replica one GPU, the Grace cores beside it and the NUMA node of its memory:
+
+| Replica | GPU | Grace cores | NUMA node | Port |
+| --- | --- | --- | --- | --- |
+| 0 | 0 | 0-35 | 0 | 8000 |
+| 1 | 1 | 36-71 | 0 | 8001 |
+| 2 | 2 | 72-107 | 1 | 8002 |
+| 3 | 3 | 108-143 | 1 | 8003 |
+
+The GPUs count in PCI bus order, as `nvidia-smi` counts them. The replicas listen on the loopback address, and clients
+reach the node through the router, on port 8080.
+
+On the node:
+
+```bash
+export WORK_DIR=<work dir>
+bash scripts/install.sh verl
+bash scripts/install.sh numactl          # numactl and numastat for the LMCache servers, where the node lacks them
+
+export MODEL=<model dir> RUN=<run dir>   # and DRAFT=<draft dir>, unless the draft is where Node Variables says
+bash examples/models/qwen3_8_27b_pear/deploy/run_node_server.sh
+```
+
+The node answers at `http://<host>:8080/v1` under the name `qwen3_8_27b` once its four replicas serve, and Ctrl-C stops
+the router, every replica and its LMCache server. Each replica's Hydra folder, its LMCache server's log
+(`lmcache_replica<index>.log`), the router's config (`router_config.yaml`) and the replicas' placement
+(`numa_manifest.yaml`) go under `RUN`.
+
+### Routing and the LMCache Host Tier
+
+The router (`pear/deploy/router/router.py`) keys each request by its prompt and what formats it, cuts the key into
+blocks, and keeps for each replica the blocks it sent there: those in the GPU's KV cache (hot) and those in the GPU's
+or the host's (warm). A request goes to the replica where it costs least:
+
+```
+cost = (queued prefill + prompt - warm + promote_cost * (warm - hot)) / max_pending_prefill_units
+     + running_weight * requests / max_running_requests
+     + kv_weight * kv_usage
+```
+
+A replica at `max_running_requests`, `max_pending_prefill_units` or `max_kv_usage` takes no request while another has
+room, and neither does one that runs `max_request_spread` more requests than the least loaded: the holder of a prefix
+that every request shares would otherwise keep them all. The numbers are the `policy` of `pear/configs/router.yaml`,
+with `node/gb300_4xtp1.yaml`'s over them: a replica is full at the 64 requests its engine runs at once
+(`engine.max_num_seqs`).
+
+The launcher (`pear/deploy/router/node_launcher.py`) starts replica 0 alone and the other three once it serves, each
+after its LMCache server has pinned its tier. Replica 0 compiles and tunes into the caches under `LOCAL_DIR`, which the
+four replicas share, and the others load what it kept so all replicas stay numerically aligned.
+
+Each replica keeps a host tier in the Grace memory of its NUMA node, in an LMCache server
+(`pear/deploy/router/lmcache.py`) started on the replica's cores before its engine. The server pins `lmcache.l1_size_gb`
+GB (`node/gb300_4xtp1.yaml`) and keeps the KV cache blocks and Gated DeltaNet states of computed prefixes, loading them
+back when a later request finds them evicted from HBM. Setting `lmcache.enable: false` in a custom node config serves
+without LMCache servers.
+
+Verify the node's NUMA placement from `<run dir>/numa_manifest.yaml`:
+
+```bash
+$WORK_DIR/envs/verl/bin/python -m pear.deploy.router.verify_numa \
+  --shared-memory-policy resident --locality-scope anonymous-and-shared <run dir>/numa_manifest.yaml
+```
+
+### Node Variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WORK_DIR` | Required | The directory `scripts/install.sh` built |
+| `NODE` | `gb300_4xtp1` | Node config under `node/` |
+| `MODEL` | Required | The model directory, NVFP4 or bf16 |
+| `DRAFT` | `$WORK_DIR/models/Qwen3.8-27B-PEAR-DFlash2` | The DFlash2 draft of the model |
+| `KV_DTYPE` | `fp8_e4m3` | The KV cache's dtype; `bfloat16` for a bf16 KV cache, the only one of a bf16 model |
+| `RUN` | Required | The run directory |
+| `PORT` | 8080 | The router's port |
+| `LOCAL_DIR` | `/var/tmp/<user>/pear` | A directory on the node's own disk: the caches of what the replicas compile |
+| `VERL_ENV` | `$WORK_DIR/envs/verl` | The environment of the launcher and the replicas |
+
+Extra arguments to `run_node_server.sh` are passed to `pear.deploy.router.node_launcher`.
 
 ## Serve through Claude Code
 

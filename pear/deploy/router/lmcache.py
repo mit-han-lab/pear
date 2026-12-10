@@ -1,0 +1,311 @@
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import aiohttp
+
+from pear.utils.logging_utils import get_logger
+from pear.utils.net_utils import free_port
+from pear.utils.system_utils import die_with_parent
+
+logger = get_logger(__name__)
+
+
+class LMCacheSidecar:
+    """One ``lmcache server`` process bound to its GPUs' NUMA node: its start, vLLM's connector to it and its clear."""
+
+    HOST = "127.0.0.1"  # the sidecar serves its own replica, on the replica's machine
+    TRANSPORT = "grpc"  # the server's transport, which the scheme of the connector's URL selects
+    NUMA_HEADROOM_GB = 100  # free memory the sidecar's NUMA node must keep after the tier is pinned
+    BASE_PORT = 5560  # + local replica index; the vLLM connector's port
+    PORT_ATTEMPT_N = 8  # free ports tried for the server before giving up, skipping those other users' sockets hold
+    # the fd channel socket LMCache's server binds for its port (lmcache.v1.platform.fd_channel.fd_channel_path), named
+    # here because an environment installed with NO_GPU=1 has no LMCache and imports this module too
+    FD_CHANNEL_SOCKET = "/dev/shm/lmcache_fd_{port}.sock"
+    HTTP_BASE_PORT = 18080  # + local replica index; the sidecar's HTTP API (cache clear)
+    MAX_WORKERS = 8  # sidecar worker threads
+    PIN_TIMEOUT_S = 1800.0  # how long the sidecar may take to pin its tier
+    STOP_TIMEOUT_S = 30.0  # how long the sidecar has to exit once it is told to stop, before it is killed
+    # eviction: the tier is pinned up front and a store that cannot reserve space is skipped, so a high watermark
+    # only trades headroom for capacity; small rounds evict the superseded recurrent pages without taking live
+    # prefixes
+    EVICTION_POLICY = "LRU"
+    EVICTION_RATIO = 0.05  # share of the tier freed per eviction round
+    EVICTION_WATERMARK = 0.8  # tier fill level that triggers eviction
+    POLL_S = 5.0  # between checks of the sidecar's log while it pins
+    CLEAR_PATH = "/cache/clear"  # the sidecar's HTTP API path that clears the whole tier
+    # forced: a clear that is not keeps read-locked objects and stores in flight, the KV of the weights just replaced
+    CLEAR_BODY = {"tier": "l1", "force": True}
+    CONNECTOR_MODULE = "lmcache.integration.vllm.lmcache_mp_connector"  # LMCache's own connector, by its module
+    CLEAR_TIMEOUT_S = 120.0  # a force-clear is bookkeeping; beyond this the sidecar is stuck
+    ERROR_TEXT_CHARS = 200  # of the sidecar's answer, in the error of a failed clear
+    NUMA_MIN_LOCAL_FRACTION = 0.95  # share of the sidecar's resident memory that must be on its NUMA node
+    PIN_PATTERN = re.compile(
+        rb"now total is (\d+) MB / (\d+) MB"
+    )  # the pin-progress line: MB pinned so far / MB in the tier
+
+    def __init__(
+        self,
+        cuda_visible_devices: str,
+        l1_size_gb: int,
+        log_path: Path,
+        numa_node: int | None = None,
+        cpus: str | None = None,
+        environment: dict[str, str] | None = None,
+    ) -> None:
+        self.cuda_visible_devices = cuda_visible_devices
+        self.l1_size_gb = l1_size_gb
+        self.log_path = log_path
+        self.numa_node = numa_node  # the NUMA node of its memory; None: its first GPU's
+        self.cpus = cpus  # its cores, as numactl lists them; None: its NUMA node's
+        self.environment = environment or {}  # its environment variables, over this process's
+        self.process: subprocess.Popen | None = None  # the server, once started
+
+        gpus = [int(g) for g in cuda_visible_devices.split(",") if g.strip()]
+        index = min(gpus) // len(gpus)  # 0 for the node's first TP group, 1 for the second: distinct ports
+        # shared nodes: fixed ports collide with other users' servers
+        self.port = self._server_port(self.BASE_PORT + index)
+        self.http_port = free_port(self.HTTP_BASE_PORT + index)
+
+    def start(self) -> None:
+        """Start ``lmcache server`` bound to its NUMA node and wait until its CPU tier is fully pinned."""
+        # LMCache's allocator drops the NUMA node id, so placement is enforced with numactl --membind: a tier on the
+        # other node exhausts it once two replicas share a node (swap, stalls, heartbeat loss)
+        numa_node = self._numa_node(self.cuda_visible_devices) if self.numa_node is None else self.numa_node
+        available_mb = self._available_mb(numa_node)
+        if available_mb < (self.l1_size_gb + self.NUMA_HEADROOM_GB) * 1024:
+            raise RuntimeError(
+                f"NUMA node {numa_node} has {available_mb} MB available, "
+                f"need {self.l1_size_gb} GB tier + {self.NUMA_HEADROOM_GB} GB"
+            )
+
+        command = [
+            "numactl",
+            # on its own cores where it has some: a replica that shares its NUMA node keeps the other cores
+            f"--cpunodebind={numa_node}" if self.cpus is None else f"--physcpubind={self.cpus}",
+            f"--membind={numa_node}",
+            # the CLI of this actor's own interpreter (``lmcache`` console script = ``lmcache.cli.main:main``)
+            sys.executable,
+            "-m",
+            "lmcache.cli.main",
+            "server",
+            "--host",
+            self.HOST,
+            "--port",
+            str(self.port),
+            "--http-port",
+            str(self.http_port),
+            "--transport",
+            self.TRANSPORT,
+            # no --chunk-size: LMCache's default is the least chunk, which its vLLM connector raises to a multiple of
+            # the engine's KV cache block (all its groups' blocks) when the replica registers, whatever a drafter adds
+            "--separate-object-groups",
+            "--l1-size-gb",
+            str(self.l1_size_gb),
+            "--eviction-policy",
+            self.EVICTION_POLICY,
+            "--eviction-ratio",
+            str(self.EVICTION_RATIO),
+            "--eviction-trigger-watermark",
+            str(self.EVICTION_WATERMARK),
+            "--max-workers",
+            str(self.MAX_WORKERS),
+            "--supported-transfer-mode",
+            "lmcache_driven",
+        ]
+        environment = {
+            **os.environ,
+            **self.environment,
+            "CUDA_VISIBLE_DEVICES": self.cuda_visible_devices,
+            "LMCACHE_DISABLE_BANNER": "1",
+            "LMCACHE_LOG_LEVEL": "INFO",
+        }  # the pin-progress line that signals readiness is logged at INFO
+
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        # the log is appended to (a resumed run reuses its RUN dir), so only the bytes written by this server count:
+        # an earlier server's final "now total is N MB / N MB" line must not pass as this one's readiness
+        log_offset = self.log_path.stat().st_size if self.log_path.exists() else 0
+        with self.log_path.open("ab") as log:
+            self.process = subprocess.Popen(
+                command,
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                preexec_fn=die_with_parent,
+            )
+
+        self._wait_pinned(self.process, numa_node, log_offset)
+
+    def stop(self) -> None:
+        """Stop the server if it runs: told to exit, and killed when it has not within STOP_TIMEOUT_S."""
+        if self.process is None or self.process.poll() is not None:
+            return
+
+        self._signal_group(self.process, signal.SIGTERM)
+        try:
+            self.process.wait(self.STOP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            self._signal_group(self.process, signal.SIGKILL)
+            self.process.wait()
+            Path(self.FD_CHANNEL_SOCKET.format(port=self.port)).unlink(missing_ok=True)
+
+    @staticmethod
+    def _signal_group(process: subprocess.Popen, signum: int) -> None:
+        """Send a signal to the sidecar's session process group, falling back to its PID."""
+        try:
+            os.killpg(os.getpgid(process.pid), signum)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            process.send_signal(signum)
+
+    def connector_config(self) -> dict:
+        """vLLM's kv_transfer_config of the replica whose KV cache this sidecar keeps."""
+        return {
+            "kv_connector": "LMCacheMPConnector",
+            # named by its module: without it vLLM falls back to its built-in connector, which refuses hybrid models,
+            # whenever LMCache's import fails, and says so only at INFO
+            "kv_connector_module_path": self.CONNECTOR_MODULE,
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "lmcache.mp.host": f"{self.TRANSPORT}://{self.HOST}",
+                "lmcache.mp.port": self.port,
+                # the next turn carries this turn's generated tokens verbatim: their chunks are stored too
+                "lmcache.mp.save_decode_cache": True,
+                # vLLM's KV cache allocated as the engine sizes it (enable_extensible_kv_cache off), shared over CUDA IPC
+                "lmcache.mp.use_vmm_api": False,
+            },
+        }
+
+    async def clear(self) -> int:
+        """Clear the whole tier and return the status of the sidecar's answer, which is 200, or raise on another."""
+        url = f"http://{self.HOST}:{self.http_port}{self.CLEAR_PATH}"
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.CLEAR_TIMEOUT_S)) as session:
+            async with session.post(url, json=self.CLEAR_BODY) as response:
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"LMCache invalidate {self.CLEAR_PATH} -> {response.status}: "
+                        f"{(await response.text())[: self.ERROR_TEXT_CHARS]}"
+                    )
+
+                return response.status
+
+    @classmethod
+    def _server_port(cls, preferred_port: int) -> int:
+        """A free port for the server whose fd channel socket is absent or this user's."""
+        candidate = preferred_port
+
+        for _ in range(cls.PORT_ATTEMPT_N):
+            port = free_port(candidate)
+            # LMCache names the socket by the port in a directory every user shares: another user's dead server leaves
+            # its socket behind, which this user cannot remove
+            socket_path = Path(cls.FD_CHANNEL_SOCKET.format(port=port))
+            if not socket_path.exists() or socket_path.stat().st_uid == os.getuid():
+                return port
+            candidate = 0  # the OS picks the next one
+
+        raise RuntimeError(
+            f"no port for the lmcache server in {cls.PORT_ATTEMPT_N} tries: other users hold their sockets"
+        )
+
+    def _wait_pinned(self, process: subprocess.Popen, numa_node: int, log_offset: int) -> None:
+        """Wait until the server's log shows its whole tier pinned, with at least NUMA_MIN_LOCAL_FRACTION on
+        ``numa_node``."""
+        deadline = time.monotonic() + self.PIN_TIMEOUT_S
+
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"lmcache server exited with {process.returncode}, see {self.log_path}")
+            matches = self.PIN_PATTERN.findall(self.log_path.read_bytes()[log_offset:])
+            if matches and matches[-1][0] == matches[-1][1]:
+                try:
+                    numastat_output = subprocess.run(
+                        ["numastat", "-p", str(process.pid)], capture_output=True, text=True, check=True
+                    ).stdout
+                    placement = self._numastat_nodes_mb(numastat_output)
+                    local_mb = placement[numa_node]
+                    local_fraction = local_mb / max(1, sum(placement.values()))
+                except Exception:
+                    self._signal_group(process, signal.SIGKILL)
+                    process.wait()
+                    raise
+                if local_fraction < self.NUMA_MIN_LOCAL_FRACTION:
+                    self._signal_group(process, signal.SIGKILL)
+                    process.wait()
+                    raise RuntimeError(
+                        f"lmcache server on port {self.port} is not on NUMA node {numa_node}: {placement} MB per node"
+                    )
+                logger.info(
+                    "lmcache server on port %d pinned %s MB, %.1f%% on NUMA node %d",
+                    self.port,
+                    matches[-1][1].decode(),
+                    100 * local_fraction,
+                    numa_node,
+                )
+                return
+            time.sleep(self.POLL_S)
+
+        self._signal_group(process, signal.SIGKILL)
+        process.wait()
+        raise RuntimeError(
+            f"lmcache server on port {self.port} did not finish pinning within {self.PIN_TIMEOUT_S}s, "
+            f"see {self.log_path}"
+        )
+
+    @staticmethod
+    def _numastat_nodes_mb(output: str) -> dict[int, int]:
+        """Resident MB per NUMA node ID from ``numastat -p`` output, matching Node headers when present."""
+        lines = output.splitlines()
+        node_ids: list[int] = []
+        for line in lines:
+            found = re.findall(r"\bNode\s+(\d+)\b", line)
+            if found:
+                node_ids = [int(n) for n in found]
+                break
+        total = [line for line in lines if line.startswith("Total")][-1].split()
+        values = [int(float(x)) for x in total[1:-1]]
+        if len(node_ids) == len(values):
+            return dict(zip(node_ids, values))
+        return dict(enumerate(values))
+
+    @staticmethod
+    def _numa_node(cuda_visible_devices: str) -> int:
+        """The NUMA node of the first visible GPU, from its PCI bus id in sysfs."""
+        gpu = int(cuda_visible_devices.split(",")[0])
+        bus = subprocess.run(
+            ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader", "-i", str(gpu)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        # sysfs names the PCI domain with 4 digits, nvidia-smi with 8
+        numa_node = int(Path(f"/sys/bus/pci/devices/{bus[4:].lower()}/numa_node").read_text())
+        if numa_node < 0:
+            raise RuntimeError(f"GPU {gpu} ({bus}) reports no NUMA node")
+
+        return numa_node
+
+    @staticmethod
+    def _available_mb(numa_node: int) -> int:
+        """Memory the kernel can hand to a new allocation on ``numa_node``: free pages plus reclaimable page cache and
+        slab."""
+        # numactl -H's "free" excludes the cache
+        fields = {}
+
+        for line in Path(f"/sys/devices/system/node/node{numa_node}/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                fields[parts[2].rstrip(":")] = int(parts[3])
+
+        if "MemFree" not in fields:
+            raise RuntimeError(f"cannot read meminfo of NUMA node {numa_node}")
+
+        return sum(fields.get(k, 0) for k in ("MemFree", "Active(file)", "Inactive(file)", "SReclaimable")) // 1024

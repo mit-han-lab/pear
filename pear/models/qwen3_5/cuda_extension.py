@@ -14,6 +14,7 @@ class CudaExtension:
     CUDA_FLAGS: tuple
     HOST_FLAGS = ("-O3",)  # of the host compiler, for the ops' wrappers
     LINK_FLAGS: tuple
+    INCLUDE_DIRS: tuple[Path, ...] = ()  # extra header directories shared across extensions
     is_loaded = False
 
     @classmethod
@@ -40,6 +41,7 @@ class CudaExtension:
                 extra_cuda_cflags=list(cls.CUDA_FLAGS),
                 extra_cflags=list(cls.HOST_FLAGS),
                 extra_ldflags=list(cls.LINK_FLAGS),
+                extra_include_paths=[str(path) for path in cls.INCLUDE_DIRS],
                 is_python_module=False,
             )
         finally:

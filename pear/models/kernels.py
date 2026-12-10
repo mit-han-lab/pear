@@ -100,7 +100,7 @@ class RolloutKernels(ABC):
 
 
 class DeployKernels(ABC):
-    """A model family's vLLM classes and patches for a server of one session, named by kernels as a class path."""
+    """A model family's vLLM classes and patches for a server of one checkpoint, named by kernels as a class path."""
 
     # the class path, set by the server for the engine processes it starts, which inherit its environment
     ENV = "PEAR_DEPLOY_KERNELS"
@@ -129,6 +129,14 @@ class DeployKernels(ABC):
         return cls.from_env() is cls
 
     @classmethod
+    def configure_engine(cls, engine_args: dict) -> None:
+        """Set what the kernels need in the engine's arguments, in the server before vLLM parses them: the compilation
+        settings (configure_server) unless a family sets more."""
+        cls.configure_server(
+            engine_args["compilation_config"], engine_args["max_num_seqs"], engine_args["max_num_batched_tokens"]
+        )
+
+    @classmethod
     @abstractmethod
     def configure_server(cls, compilation_config: dict, max_num_seqs: int, max_num_batched_tokens: int) -> None:
         """The settings of the process that builds the engine config (the server), before it builds it."""
@@ -138,3 +146,8 @@ class DeployKernels(ABC):
     def install_worker(cls, vllm_config: VllmConfig) -> None:
         """Register the deploy kernels' classes and apply their patches in an engine process, before it builds its
         model."""
+
+    @classmethod  # noqa: B027  (a default, not abstract)
+    def check_model(cls, model: torch.nn.Module, vllm_config: VllmConfig) -> None:
+        """Raise unless an engine process built the deploy kernels' model: no check unless a family's kernels replace
+        vLLM's own."""

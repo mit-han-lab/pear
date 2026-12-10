@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pear.models.kernels import DeployKernels
-from pear.models.qwen3_5.deploy.blackwell.gpu_backend import (
+from pear.models.qwen3_5.deploy.blackwell.megakernel.gpu_backend import (
     BlackwellBf16DeployGpuBackend,
     BlackwellNvfp4DeployGpuBackend,
 )
