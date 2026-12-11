@@ -274,17 +274,28 @@ class RunComparison:
         """Per-sample score of one benchmark's evalscope reviews (mean over its repeats), keyed by the sample's id."""
         scores: dict[str, list[float]] = {}
         for path in glob.glob(os.path.join(run_dir, name, "**", "reviews", "**", "*.jsonl"), recursive=True):
+            reviews_by_repeat: dict[tuple[str, str | int], float] = {}
             with open(path) as reviews:
                 for line in reviews:
                     review = json.loads(line)
                     sample = review.get("sample_score", {})
                     # the repeats of a sample share its group id
                     key = str(sample.get("group_id", review.get("index")))
+                    sample_key = f"{os.path.basename(path)}:{key}"
                     score = sample.get("score", {})
                     value = score.get("main_score_name") and score["value"].get(score["main_score_name"])
                     if value is None:
                         value = next(iter(score.get("value", {}).values()), 0.0)
-                    scores.setdefault(f"{os.path.basename(path)}:{key}", []).append(float(value))
+                    repeat_id = sample.get("sample_id")
+                    if repeat_id is None:
+                        repeat_id = review.get("index")
+                    if type(repeat_id) in (int, str):
+                        # EvalScope keeps the last cached review of each identified repeat.
+                        reviews_by_repeat[sample_key, repeat_id] = float(value)
+                    else:
+                        scores.setdefault(sample_key, []).append(float(value))
+            for (sample_key, _), value in reviews_by_repeat.items():
+                scores.setdefault(sample_key, []).append(value)
 
         return {sample_key: sum(repeat_scores) / len(repeat_scores) for sample_key, repeat_scores in scores.items()}
 
