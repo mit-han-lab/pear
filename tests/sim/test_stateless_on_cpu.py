@@ -36,6 +36,10 @@ from pear.sim.server import ServerPool
 REPO = str(Path(pear.__file__).resolve().parents[1])
 
 
+class FatalSimError(RuntimeError):
+    pass
+
+
 class EchoEnv(StatelessEnv):
     SERVER_RESOURCES = {"num_cpus": 0, "resources": {"sim": 1}}
     START_TIMEOUT_S = 60.0  # a child imports Python and pear in seconds
@@ -64,6 +68,10 @@ class EchoEnv(StatelessEnv):
     def __init__(self, task):
         self.task = task
 
+    @classmethod
+    def is_fatal_error(cls, exc):
+        return isinstance(exc, FatalSimError)
+
     def rollout(self, history, action):
         what = action.get("do") if isinstance(action, dict) else None
         if what is not None and ("once" not in action or not Path(action["once"]).exists()):
@@ -71,6 +79,8 @@ class EchoEnv(StatelessEnv):
                 Path(action["once"]).touch()
             if what == "raise":
                 raise ValueError("the env raised")
+            if what == "fatal":
+                raise FatalSimError("fatal sim context error")
             if what == "exit":
                 os._exit(3)
             time.sleep(3600)
@@ -205,6 +215,25 @@ def test_an_exception_of_the_env_fails_its_call_and_keeps_the_process(servers):
 
     assert "ValueError: the env raised" in str(error)
     assert following["pid"] == opened["pid"] and following["history"] == []
+
+
+def test_a_fatal_exception_exits_the_process_and_retries_in_a_fresh_one(servers, tmp_path):
+    servers.start()
+    client = servers.client
+
+    async def play():
+        opened = await client.open("e", {"task": 1})
+        retried = await client.step("e", {"do": "fatal", "once": str(tmp_path / "met")})
+        return opened, retried, await client.step("e", "next")
+
+    opened, retried, following = asyncio.run(play())
+
+    assert retried["pid"] != opened["pid"] and following["pid"] == retried["pid"]
+    assert following["history"] == [{"do": "fatal", "once": str(tmp_path / "met")}]
+    with pytest.raises(ProcessLookupError):
+        os.kill(opened["pid"], 0)
+    [log] = servers.log_dir.glob("*/sim-1.log")
+    assert "FatalSimError: fatal sim context error" in log.read_text()
 
 
 def test_a_process_that_fails_every_time_fails_the_call_and_the_next_call_gets_a_fresh_one(servers):

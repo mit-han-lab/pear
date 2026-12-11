@@ -86,6 +86,11 @@ class StatelessEnv(BaseEnv):
         initial observation) and returns the result."""
 
     @classmethod
+    def is_fatal_error(cls, exc: Exception) -> bool:
+        """Whether ``exc`` leaves this simulator process unusable so it must exit for the server to respawn it."""
+        return False
+
+    @classmethod
     def run(cls, conn: Connection) -> None:
         env_by_args: dict[str, StatelessEnv] = {}  # each built when its first call comes
         conn.send("ready")
@@ -101,7 +106,11 @@ class StatelessEnv(BaseEnv):
                 if args_key not in env_by_args:
                     env_by_args[args_key] = cls(**request["env_args"])
                 reply = env_by_args[args_key].rollout(request["history"], request["action"])
-            except Exception:  # reported to the client: the trajectory fails with it
+            except Exception as exc:  # reported to the client: the trajectory fails with it
+                if cls.is_fatal_error(exc):
+                    # leave without replying so the server sees EOF, respawns a fresh process and retries
+                    traceback.print_exc()
+                    break
                 reply = {"error": traceback.format_exc()}
 
             conn.send(reply)
