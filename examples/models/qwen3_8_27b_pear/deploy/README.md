@@ -7,9 +7,9 @@ vLLM on one GPU, and `run_station.sh` lets it drive a YAM or an SO-101 robot fro
 
 | GPU | `GPU` | Model | KV cache |
 | --- | --- | --- | --- |
-| GB300 | `gb300` | NVFP4 | bf16 or FP8 |
-| GB300 | `gb300` | bf16 | bf16 |
+| GB300 | `gb300` | NVFP4 or BF16 | BF16 or FP8 |
 | RTX 5090 | `rtx5090` | NVFP4 | FP8 |
+| RTX PRO 6000 | `rtxpro6000` | NVFP4 | BF16 or FP8 |
 
 The model is served with a DFlash draft of it.
 
@@ -21,7 +21,7 @@ On the machine of the GPU:
 export WORK_DIR=<work dir>
 bash scripts/install.sh server
 
-export GPU=gb300 MODEL=<model dir> DRAFT=<draft dir> RUN=<run dir>   # on an RTX 5090: GPU=rtx5090
+export GPU=gb300 MODEL=<model dir> DRAFT=<draft dir> RUN=<run dir>   # or GPU=rtx5090, GPU=rtxpro6000
 bash examples/models/qwen3_8_27b_pear/deploy/run_server.sh           # [engine.kv_cache_dtype=bfloat16|fp8_e4m3]
 ```
 
@@ -202,7 +202,7 @@ With `CLAUDE_CODE=<service host>:8001`, the page also offers the model through C
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `GPU` | Required | `gb300` or `rtx5090` |
+| `GPU` | Required | `gb300`, `rtx5090` or `rtxpro6000` |
 | `MODEL` | Required | The model directory, NVFP4 or bf16 |
 | `DRAFT` | Required | The DFlash draft of the model |
 | `RUN` | Required | The run directory |

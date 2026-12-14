@@ -10,7 +10,11 @@ from pear.models.qwen3_5.deploy.blackwell.gpu_backend import (
 )
 from pear.models.qwen3_5.deploy.gpu_backend import DeployGpuBackend
 from pear.models.qwen3_5.deploy.memory_plan import MemoryPlan
-from pear.models.qwen3_5.deploy.rtx_blackwell.gpu_backend import RtxBlackwellNvfp4DeployGpuBackend
+from pear.models.qwen3_5.deploy.rtx_blackwell.gpu_backend import (
+    Rtx5090Nvfp4Fp8KvDeployGpuBackend,
+    RtxPro6000Nvfp4Bf16KvDeployGpuBackend,
+    RtxPro6000Nvfp4Fp8KvDeployGpuBackend,
+)
 from pear.models.qwen3_5.gpu_backend import VllmGpuBackend
 from pear.utils.logging_utils import get_logger
 
@@ -29,7 +33,9 @@ class Qwen3_5DeployKernels(DeployKernels):
         BlackwellNvfp4Bf16KvDeployGpuBackend,
         BlackwellNvfp4Fp8KvDeployGpuBackend,
         BlackwellBf16DeployGpuBackend,
-        RtxBlackwellNvfp4DeployGpuBackend,
+        Rtx5090Nvfp4Fp8KvDeployGpuBackend,
+        RtxPro6000Nvfp4Bf16KvDeployGpuBackend,
+        RtxPro6000Nvfp4Fp8KvDeployGpuBackend,
     )
 
     @classmethod
