@@ -5,10 +5,11 @@
 # and no work directory.
 #   bash scripts/install/compile_constraints.sh <environment>
 #   environments: verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station | claude_code
+#     | qwen4_server
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-ENVIRONMENT=${1:?verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station | claude_code}
+ENVIRONMENT=${1:?missing environment (see scripts/install/compile_constraints.sh)}
 ENVIRONMENT_DIR=$ROOT/scripts/install/$ENVIRONMENT
 # a simulator environment's directory
 SIM_ENVIRONMENT_DIR=$ROOT/scripts/install/sim/$ENVIRONMENT
@@ -26,6 +27,11 @@ case "$ENVIRONMENT" in
   server)
     PYTHON_VERSION=$SERVER_PYTHON_VERSION
     INDEX_ARGS=(--torch-backend "$SERVER_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL")
+    ;;
+  qwen4_server)
+    PYTHON_VERSION=$QWEN4_SERVER_PYTHON_VERSION
+    INDEX_ARGS=(--torch-backend "$QWEN4_SERVER_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL"
+      --index "$QWEN4_SERVER_JIT_CACHE_INDEX_URL" --index "$QWEN4_SERVER_VLLM_WHEELS_INDEX_URL")
     ;;
   libero)
     ENVIRONMENT_DIR=$SIM_ENVIRONMENT_DIR
@@ -58,7 +64,8 @@ case "$ENVIRONMENT" in
     ;;
   *)
     echo "unknown environment $ENVIRONMENT" >&2
-    echo "  environments: verl | server | libero | libero_plus | libero_pro | robodojo | evalscope | station" \
+    echo "  environments: verl | server | qwen4_server | libero | libero_plus | libero_pro | robodojo | evalscope" \
+      "| station" \
       "| claude_code" >&2
     exit 1
     ;;

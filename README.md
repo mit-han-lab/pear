@@ -48,6 +48,7 @@ PEAR deploys with:
 
 ## News
 
+- [2026/12] PEAR now serves [Qwen4-35B-A3B](examples/models/qwen4_35b_a3b/deploy/README.md) (NVFP4 + DFlash2) with fused decode megakernels across GB300 (**1,483 tokens/s**), RTX 5090 (**759 tokens/s**), RTX PRO 6000 (**700 tokens/s**) and DGX Spark (**152 tokens/s**).
 - [2026/11] The model server now supports the [RTX PRO 6000](examples/models/qwen3_8_27b_pear/deploy/README.md#hardware), which holds the model's full 260k-token context on one GPU. With a megakernel, the NVFP4 model decodes at **264 tokens/s** with a bf16 KV cache and **276 tokens/s** with an FP8 KV cache.
 - [2026/11] PEAR now trains with [MTP speculative decoding](examples/models/qwen3_8_27b_pear/train/README.md#variables) by default, which makes **end-to-end training ~40% faster**.
 - [2026/11] We released a [DFlash2 checkpoint](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) for Qwen3.8-27B-PEAR. With it, the NVFP4 model decodes at **921 tokens/s** on one GB300 and **262 tokens/s** on one RTX 5090.
@@ -74,6 +75,7 @@ Then start a Ray cluster and launch your first run:
 | Model | Recipes |
 | --- | --- |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | [train](examples/models/qwen3_8_27b_pear/train), [deploy](examples/models/qwen3_8_27b_pear/deploy) |
+| [Qwen4-35B-A3B](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | [deploy](examples/models/qwen4_35b_a3b/deploy) |
 
 ## Supported Environments
 

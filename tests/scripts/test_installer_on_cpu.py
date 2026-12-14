@@ -28,6 +28,7 @@ TARGETS = [
     "mesa",
     "imagemagick",
     "libero_run",
+    "qwen4_server",
 ]
 # the model's download, a command of its own that builds under the work directory as a target does
 DOWNLOAD_MODEL = "scripts/download_model.sh"
@@ -715,6 +716,28 @@ def test_the_server_s_environment_is_its_extra_at_its_own_pins_with_its_cuda_too
         "uv pip install --python WORK/envs/server/bin/python --no-deps -e TREE",
     ]
     # a CUDA_HOME for the kernels' first build: lib64 and the runtime's unversioned library
+    assert os.readlink(toolkit / "lib64") == "lib"
+    assert os.readlink(toolkit / "lib/libcudart.so") == "libcudart.so.13"
+
+
+def test_qwen4_s_server_environment_is_its_extra_at_its_own_pins_with_its_jit_cache_and_cuda_toolkit(installer):
+    process = installer.run("qwen4_server")
+
+    toolkit = installer.work_dir / "envs/qwen4_server/site-packages/nvidia/cu13"
+    assert process.returncode == 0, process.stderr
+    assert not (installer.work_dir / "envs/verl").exists()
+    assert not (installer.work_dir / "envs/server").exists()
+    assert installer.calls("uv venv") == ["uv venv --clear --python 3.12.15 WORK/envs/qwen4_server"]
+    assert installer.calls("uv pip") == [
+        "uv pip install --python WORK/envs/qwen4_server/bin/python"
+        " --constraint TREE/scripts/install/qwen4_server/constraints.txt --torch-backend=cu132"
+        " --index https://wheels.vllm.ai/3c5c1dcc9ee9f09e5ca1cda07c715c8d315244f7"
+        " --find-links https://flashinfer.ai/whl/flashinfer-cubin/ -r TREE/pyproject.toml --extra qwen4_server",
+        "uv pip install --python WORK/envs/qwen4_server/bin/python --no-deps"
+        " --constraint TREE/scripts/install/qwen4_server/constraints.txt"
+        " --index https://flashinfer.ai/whl/cu130 -r TREE/pyproject.toml --extra qwen4_server_jit_cache",
+        "uv pip install --python WORK/envs/qwen4_server/bin/python --no-deps -e TREE",
+    ]
     assert os.readlink(toolkit / "lib64") == "lib"
     assert os.readlink(toolkit / "lib/libcudart.so") == "libcudart.so.13"
 

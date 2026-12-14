@@ -1,0 +1,26 @@
+# @package _global_
+# What a deploy of a Qwen4 MoE model sets on top of pear/configs/server.yaml, whatever its checkpoint and its GPU. A
+# deploy recipe of examples/models composes it with the override +qwen4_moe=deploy.
+speculative:  # a DFlash2 draft's block: the target's token and the draft's proposals
+  method: dflash
+  num_speculative_tokens: 7
+  draft_sample_method: probabilistic
+  rejection_sample_method: block  # the proposals are accepted or rejected as a block
+  # Qwen4MoeVllmAdapter.DRAFT_ATTENTION_BACKEND: the draft's sliding-window KV group pages at the target's block size
+  attention_backend: TRITON_ATTN
+# the family's vLLM classes and patches for one session on one GPU, the decode megakernel among them; with
+# pear.models.qwen4_moe.deploy.vllm_kernels.Qwen4MoeVllmKernels, vLLM's own kernels decode
+kernels: pear.models.qwen4_moe.deploy.deploy_kernels.Qwen4MoeDeployKernels
+engine:
+  trust_remote_code: true  # Qwen4's native tokenizer and multimodal processor live in the checkpoint repository
+  dtype: bfloat16  # the dtype of what a checkpoint leaves unquantized
+  # 1,022 x 1,024 (2^20 - 2,048): near the checkpoint's 1M RoPE table with Q4.TMAX = 8 headroom
+  max_model_len: 1046528
+  max_num_batched_tokens: 8192  # a prefill chunk's tokens at most
+  limit_mm_per_prompt: {image: 0, video: 0}  # text requests only
+  # the requests' default sampling, which the decode megakernel's sampler implements
+  override_generation_config: {temperature: 1.0, top_k: 20, top_p: 0.95, repetition_penalty: 1.0}
+  # the thinking before the answer, which the APIs return apart from the answer: as reasoning, as thinking blocks
+  reasoning_parser: qwen3
+  compilation_config:
+    cudagraph_mode: FULL_DECODE_ONLY  # vLLM's graphs of the decode steps the megakernel does not run
