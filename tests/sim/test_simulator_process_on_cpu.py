@@ -1,6 +1,10 @@
+import errno
 import importlib
+import os
 import pickle
+import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -77,3 +81,99 @@ def test_a_process_imports_pear_from_the_tree_of_its_starter(env_class, tmp_path
     process.wait_or_kill(None)
 
     assert Path(reply["contract_file"]) == REPO / "pear" / "sim" / "env.py"
+
+
+class TestKillOwnership:
+    """A kill reaches the process's group while the process is unreaped, and nothing once it was reaped: never a group
+    of a process that took its pid since."""
+
+    SLEEP_S = 60.0  # the stand-in processes' life: past any test
+    KILL_WAIT_S = 1.0  # the timed wait that gives up before the kill
+    GONE_WAIT_S = 10.0  # how long a killed child may take to be gone
+    POLL_S = 0.05  # between two looks at a child's state
+
+    @pytest.fixture(autouse=True, params=["pidfd", "no_pidfd"])
+    def platform(self, request, monkeypatch):
+        """With a pidfd, or on a platform that refuses one (an older kernel, a seccomp filter): the wait falls back."""
+        if request.param == "no_pidfd":
+
+            def refused(pid):
+                raise OSError(errno.ENOSYS, "pidfd_open")
+
+            monkeypatch.setattr(os, "pidfd_open", refused, raising=False)
+
+    @pytest.fixture
+    def sleeper(self, tmp_path):
+        """A SimulatorProcess whose command is a sleeping Python, started."""
+        yield from self.started(tmp_path, f"import time; time.sleep({self.SLEEP_S})")
+
+    @pytest.fixture
+    def parent(self, tmp_path):
+        """A SimulatorProcess whose command starts a sleeping child, writes the child's pid to a file, then sleeps."""
+        child_file = tmp_path / "child.pid"
+        code = (
+            "import pathlib, subprocess, sys, time; "
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({self.SLEEP_S})']); "
+            f"pathlib.Path({str(child_file)!r}).write_text(str(child.pid)); time.sleep({self.SLEEP_S})"
+        )
+        for process in self.started(tmp_path, code):
+            yield process, child_file
+
+    def started(self, tmp_path, code):
+        """Yields a started SimulatorProcess running ``code``, killed at the end if it still runs."""
+        process = SimulatorProcess("stand-in", object, sys.executable, [], dict(os.environ), tmp_path, tmp_path)
+        process.command = [sys.executable, "-c", code]
+        process.start()
+        yield process
+        if process.popen.poll() is None:
+            os.killpg(process.popen.pid, signal.SIGKILL)
+            process.popen.wait()
+
+    def test_a_process_reaped_between_the_wait_and_the_kill_is_not_signalled_by_its_old_pid(self, sleeper, monkeypatch):
+        signalled_groups = []
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: signalled_groups.append(pgid))
+        real_ended = sleeper._ended
+
+        def wait_that_loses_the_race(timeout):
+            if timeout == self.KILL_WAIT_S:  # the timed wait gives up just as another thread reaps the process
+                sleeper.popen.kill()
+                assert real_ended(None)
+                sleeper.poll()
+                return False
+            return real_ended(timeout)
+
+        monkeypatch.setattr(sleeper, "_ended", wait_that_loses_the_race)
+
+        sleeper.wait_or_kill(self.KILL_WAIT_S)
+
+        assert signalled_groups == []  # its pid, free to be reused, was never signalled
+        assert sleeper.popen.returncode == -signal.SIGKILL
+
+    def test_a_process_that_does_not_end_is_killed_and_reaped(self, sleeper):
+        sleeper.wait_or_kill(self.KILL_WAIT_S)
+
+        assert sleeper.popen.returncode == -signal.SIGKILL
+
+    def test_the_children_a_process_started_are_killed_with_it(self, parent):
+        process, child_file = parent
+        deadline = time.monotonic() + self.GONE_WAIT_S
+        while not child_file.exists() or not child_file.read_text():
+            assert time.monotonic() < deadline, "the child did not start"
+            time.sleep(self.POLL_S)
+        child_pid = int(child_file.read_text())
+
+        process.wait_or_kill(self.KILL_WAIT_S)
+
+        assert process.popen.returncode == -signal.SIGKILL
+        while self.alive(child_pid):  # an orphan, reaped by init once killed
+            assert time.monotonic() < deadline, f"the child {child_pid} outlived its parent's kill"
+            time.sleep(self.POLL_S)
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        """Whether ``pid`` names a process that has not ended (a zombie counts as ended)."""
+        try:
+            with open(f"/proc/{pid}/stat") as stat_file:
+                return stat_file.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):  # gone before the open, or reaped between the open and the read
+            return False

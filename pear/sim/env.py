@@ -72,6 +72,12 @@ class BaseEnv(ABC):
         """Returns the family's facts for the episode of ``result``."""
         return cls.ENVIRONMENT_PROMPT
 
+    @classmethod
+    def affinity_key(cls, env_args: dict[str, Any]) -> Any:
+        """What a server's process stays warm on after a call of an episode of ``env_args``, so that the pool lends a
+        later call of the same key to it first; None (the default): nothing, any free server alike."""
+        return None
+
 
 class StatelessEnv(BaseEnv):
     """The base of an env whose process keeps nothing of an episode between calls: each call rebuilds the episode from
@@ -79,6 +85,9 @@ class StatelessEnv(BaseEnv):
 
     CLIENT_CLASS_PATH = "pear.sim.client.StatelessClient"
     ROLLOUT_TIMEOUT_S: float  # how long one call (a replay and an action) may take before its process counts as hung
+    # True: rollout takes the episode's snapshot of its last call (None: none) and its result gives the next one under
+    # "snapshot" (None when the episode is done), which the client keeps for the episode's next call
+    SNAPSHOTS = False
 
     @abstractmethod
     def rollout(self, history: list[Any], action: Any) -> EnvResult:
@@ -100,7 +109,11 @@ class StatelessEnv(BaseEnv):
                 args_key = json.dumps(request["env_args"], sort_keys=True)
                 if args_key not in env_by_args:
                     env_by_args[args_key] = cls(**request["env_args"])
-                reply = env_by_args[args_key].rollout(request["history"], request["action"])
+                env = env_by_args[args_key]
+                if cls.SNAPSHOTS:
+                    reply = env.rollout(request["history"], request["action"], request.get("snapshot"))
+                else:
+                    reply = env.rollout(request["history"], request["action"])
             except Exception:  # reported to the client: the trajectory fails with it
                 reply = {"error": traceback.format_exc()}
 

@@ -17,15 +17,15 @@ class InspectedPool(ServerPool):
         super().__init__(env_class, config, server_n)
         self.waiting_acquire_n = 0
 
-    async def acquire(self):
+    async def acquire(self, key=None):
         self.waiting_acquire_n += 1
         try:
-            return await super().acquire()
+            return await super().acquire(key)
         finally:
             self.waiting_acquire_n -= 1
 
     def free_n(self):
-        return self.free_servers.qsize()
+        return len(self.lending.free_servers)
 
     def waiting_n(self):
         return self.waiting_acquire_n
