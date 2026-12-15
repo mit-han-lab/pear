@@ -39,9 +39,8 @@ EPOCHS=${EPOCHS:-100}
 # size (trainer GPUs / SP) then divides the batch, which verl v1 would otherwise pad to lcm(dp, 8 x BATCH)
 BATCH=${BATCH:-128}
 N=${N:-8}
-# the length penalty's exponent: a success r times as long as its group's shortest keeps r ** -LENGTH_PENALTY_COEFF of
-# its reward
-LENGTH_PENALTY_COEFF=${LENGTH_PENALTY_COEFF:-0.5}
+# the length penalty's K: a success of L generated tokens is rewarded 1 + K / L instead of 1
+LENGTH_PENALTY_COEFF=${LENGTH_PENALTY_COEFF:-5000}
 # token budgets; vLLM's max_model_len is their sum, at most the model's context
 MAX_PROMPT=${MAX_PROMPT:-4096}
 MAX_RESPONSE=${MAX_RESPONSE:-256000}
@@ -113,9 +112,10 @@ ACTOR_ARGS=(
 
 ALGORITHM_ARGS=(
   # GRPO on the rewards the length penalty shapes (verl's grpo_length_penalty, 3rdparty/verl/patches), which only this
-  # recipe turns on
+  # recipe turns on, each group's advantages only centered on its mean, not divided by its std
   algorithm.adv_estimator=grpo_length_penalty
   +algorithm.length_penalty_coeff="$LENGTH_PENALTY_COEFF"
+  algorithm.norm_adv_by_std_in_grpo=false
 )
 
 TRAINER_ARGS=(

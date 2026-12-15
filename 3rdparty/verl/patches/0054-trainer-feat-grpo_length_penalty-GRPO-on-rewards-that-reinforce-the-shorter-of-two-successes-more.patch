@@ -4,31 +4,30 @@ Date: Mon, 17 Sep 2001 00:00:00 +0000
 Subject: [PATCH] [trainer] feat: grpo_length_penalty, GRPO on rewards that
  reinforce the shorter of two successes more
 
-The estimator grpo_length_penalty shapes a success's reward, an exact reward of one, into max(1, L / L_min) ** -coeff:
-L its generated tokens, L_min those of its group's shortest success and coeff algorithm.length_penalty_coeff, which
-the estimator requires. A group with a failure is normalized as in GRPO; a group of successes, which differs by length
-alone, is only centred on its mean. The v1 trainer computes it from each session's final output, as it does GRPO, and
-DAPO keeps a group of successes whose generated tokens still set their advantages apart; it reads the response masks
-of such groups alone.
+The estimator grpo_length_penalty shapes a success's reward, an exact reward of one, into 1 + K / L: L its generated
+tokens and K algorithm.length_penalty_coeff, which the estimator requires. A group with a failure is normalized as in
+GRPO; a group of successes, which differs by length alone, is only centred on its mean. The v1 trainer computes it from
+each session's final output, as it does GRPO, and DAPO keeps a group of successes whose generated tokens still set their
+advantages apart; it reads the response masks of such groups alone.
 ---
- .../trainer/ppo/test_length_penalty_on_cpu.py | 98 ++++++++++++++++++
- .../ppo/v1/test_replay_buffer_on_cpu.py       | 39 ++++++++
- .../ppo/v1/test_trainer_base_on_cpu.py        | 26 +++++
- ...est_multi_trajectories_advantage_on_cpu.py | 23 +++++
- verl/trainer/config/algorithm.py              |  3 +
- verl/trainer/ppo/core_algos.py                | 99 +++++++++++++++++++
- verl/trainer/ppo/v1/replay_buffer.py          | 62 +++++++++++-
- verl/trainer/ppo/v1/trainer_base.py           | 13 ++-
- verl/trainer/ppo/v1/utils.py                  |  8 +-
- 9 files changed, 361 insertions(+), 10 deletions(-)
+ .../trainer/ppo/test_length_penalty_on_cpu.py | 101 ++++++++++++++++++
+ .../ppo/v1/test_replay_buffer_on_cpu.py       |  39 +++++++
+ .../ppo/v1/test_trainer_base_on_cpu.py        |  26 +++++
+ ...est_multi_trajectories_advantage_on_cpu.py |  23 ++++
+ verl/trainer/config/algorithm.py              |   3 +
+ verl/trainer/ppo/core_algos.py                |  92 ++++++++++++++++
+ verl/trainer/ppo/v1/replay_buffer.py          |  62 ++++++++++-
+ verl/trainer/ppo/v1/trainer_base.py           |  13 ++-
+ verl/trainer/ppo/v1/utils.py                  |   8 +-
+ 9 files changed, 357 insertions(+), 10 deletions(-)
  create mode 100644 tests/trainer/ppo/test_length_penalty_on_cpu.py
 
 diff --git a/tests/trainer/ppo/test_length_penalty_on_cpu.py b/tests/trainer/ppo/test_length_penalty_on_cpu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..bff535316d2ac638abf5688660366b79cde88ba2
+index 0000000000000000000000000000000000000000..f21f54b084a8ca63c290edc062be5db2a5f320e3
 --- /dev/null
 +++ b/tests/trainer/ppo/test_length_penalty_on_cpu.py
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,101 @@
 +import math
 +
 +import numpy as np
@@ -73,17 +72,17 @@ index 0000000000000000000000000000000000000000..bff535316d2ac638abf5688660366b79
 +    return advantages[:, 0].tolist()
 +
 +
-+def test_a_success_s_reward_falls_with_its_length_over_the_group_s_shortest_success():
-+    shaped = apply_length_penalty(torch.tensor([1.0, 1.0, 1.0, 0.0]), torch.tensor([100, 200, 150, 50]), 1.0)
++def test_a_success_s_reward_is_one_plus_k_over_its_length():
++    shaped = apply_length_penalty(torch.tensor([1.0, 1.0, 1.0]), torch.tensor([100, 200, 400]), 200.0)
 +
-+    # the failure, though the shortest, keeps its reward and is no reference
-+    assert shaped.tolist() == pytest.approx([1.0, 0.5, 2 / 3, 0.0])
++    assert shaped.tolist() == pytest.approx([3.0, 2.0, 1.5])
 +
 +
-+def test_a_group_without_a_success_keeps_its_rewards():
-+    rewards = torch.tensor([0.0, 0.5])
++def test_a_response_that_is_not_a_success_keeps_its_reward():
++    # the failure of no generated tokens included
++    rewards = torch.tensor([0.0, 0.5, 0.0])
 +
-+    assert torch.equal(apply_length_penalty(rewards, torch.tensor([10, 20]), 1.0), rewards)
++    assert torch.equal(apply_length_penalty(rewards, torch.tensor([10, 20, 0]), 200.0), rewards)
 +
 +
 +def test_without_a_penalty_the_advantages_are_grpo_s():
@@ -98,37 +97,40 @@ index 0000000000000000000000000000000000000000..bff535316d2ac638abf5688660366b79
 +
 +def test_a_group_with_a_failure_is_divided_by_its_std_and_a_group_of_successes_only_centered():
 +    advantages = _advantages(
-+        [1.0, 1.0, 0.0, 1.0, 1.0], [100, 200, 100, 100, 200], ["mixed"] * 3 + ["solved"] * 2, length_penalty_coeff=1.0
++        [1.0, 1.0, 0.0, 1.0, 1.0],
++        [100, 300, 100, 100, 300],
++        ["mixed"] * 3 + ["solved"] * 2,
++        length_penalty_coeff=300.0,
 +    )
 +
-+    # mixed: shaped 1, 0.5 and 0, mean 0.5, std 0.5; solved: shaped 1 and 0.5, mean 0.75
-+    assert advantages == pytest.approx([1.0, 0.0, -1.0, 0.25, -0.25], abs=1e-5)
++    # mixed: shaped 4, 2 and 0, mean 2, std 2; solved: shaped 4 and 2, mean 3
++    assert advantages == pytest.approx([1.0, 0.0, -1.0, 1.0, -1.0], abs=1e-5)
 +
 +
 +def test_without_the_std_every_group_is_only_centered():
 +    advantages = _advantages(
-+        [1.0, 1.0, 0.0], [100, 200, 100], ["mixed"] * 3, length_penalty_coeff=1.0, norm_adv_by_std_in_grpo=False
++        [1.0, 1.0, 0.0], [100, 300, 100], ["mixed"] * 3, length_penalty_coeff=300.0, norm_adv_by_std_in_grpo=False
 +    )
 +
-+    assert advantages == pytest.approx([0.5, 0.0, -0.5])
++    assert advantages == pytest.approx([2.0, 0.0, -2.0])
 +
 +
-+def test_a_group_of_one_keeps_its_reward():
-+    assert _advantages([1.0], [100], ["alone"], length_penalty_coeff=1.0) == [1.0]
++def test_a_group_of_one_keeps_its_shaped_reward():
++    assert _advantages([1.0], [100], ["alone"], length_penalty_coeff=100.0) == [2.0]
 +
 +
-+@pytest.mark.parametrize("config", [{}, {"length_penalty_coeff": None}, {"length_penalty_coeff": -0.1}])
-+def test_the_estimator_refuses_a_missing_or_negative_coefficient(config):
++@pytest.mark.parametrize("config", [{}, {"length_penalty_coeff": None}, {"length_penalty_coeff": -1.0}])
++def test_the_estimator_refuses_a_missing_or_negative_k(config):
 +    with pytest.raises(ValueError, match="length_penalty_coeff"):
 +        _advantages([1.0, 0.0], [10, 20], ["a", "a"], **config)
 +
 +
 +@pytest.mark.parametrize("coeff", [math.inf, math.nan])
-+def test_a_coefficient_that_is_not_finite_is_refused(coeff):
++def test_a_k_that_is_not_finite_is_refused(coeff):
 +    with pytest.raises(ValueError, match="length_penalty_coeff"):
 +        get_length_penalty_coeff(OmegaConf.create({"length_penalty_coeff": coeff}))
 diff --git a/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py b/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
-index 83c2cc8ba4b2ade01306de4a376978dadf766ecd..39d643773d627bdb50c07bcad6a947883ed4d1c7 100644
+index 83c2cc8ba4b2ade01306de4a376978dadf766ecd..0fe5acfbff8fdc85aaa1cd5360302b223484948b 100644
 --- a/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
 @@ -19,6 +19,7 @@ versions as ``global_steps - prompt_global_steps + 1``; ``drop`` and ``wait`` ap
@@ -201,7 +203,7 @@ index 83c2cc8ba4b2ade01306de4a376978dadf766ecd..39d643773d627bdb50c07bcad6a94788
 +    uids = {spec.uid for spec in specs.values()}
 +
 +    length_penalty = functools.partial(
-+        get_adv_estimator_fn("grpo_length_penalty"), config=OmegaConf.create({"length_penalty_coeff": 0.5})
++        get_adv_estimator_fn("grpo_length_penalty"), config=OmegaConf.create({"length_penalty_coeff": 5000.0})
 +    )
 +
 +    try:
@@ -222,7 +224,7 @@ index 83c2cc8ba4b2ade01306de4a376978dadf766ecd..39d643773d627bdb50c07bcad6a94788
      """An interleaved validation lookup must not overwrite a pending training breakdown."""
      all_zero = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
 diff --git a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
-index b4ad9686c930c182cadde2a62ccdd9167537e4d4..9e0226f98d2ce8447a4658644be2a497b71354e5 100644
+index b4ad9686c930c182cadde2a62ccdd9167537e4d4..03d218dbeb2e7c884b059d8d22769ba51c05357c 100644
 --- a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
 @@ -16,7 +16,9 @@ import math
@@ -242,7 +244,7 @@ index b4ad9686c930c182cadde2a62ccdd9167537e4d4..9e0226f98d2ce8447a4658644be2a497
 +def test_the_builtin_filter_asks_the_length_penalty_about_a_group_of_equal_rewards():
 +    penalized = _trainer_with_filter_groups({"enable": True, "metric": "acc"}, trainer_mode="separate_async")
 +    penalized.config.algorithm.adv_estimator = "grpo_length_penalty"
-+    penalized.config.algorithm.length_penalty_coeff = 0.5
++    penalized.config.algorithm.length_penalty_coeff = 5000.0
 +    plain = _trainer_with_filter_groups({"enable": True, "metric": "acc"}, trainer_mode="separate_async")
 +
 +    # two successes of 4 and 2 generated tokens
@@ -255,7 +257,7 @@ index b4ad9686c930c182cadde2a62ccdd9167537e4d4..9e0226f98d2ce8447a4658644be2a497
 +    assert plain._build_replay_buffer().filter_groups_advantage_fn is None
 +
 +
-+def test_the_length_penalty_without_its_coefficient_is_refused_when_the_buffer_is_built():
++def test_the_length_penalty_without_its_k_is_refused_when_the_buffer_is_built():
 +    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc"}, trainer_mode="separate_async")
 +    trainer.config.algorithm.adv_estimator = "grpo_length_penalty"
 +
@@ -267,7 +269,7 @@ index b4ad9686c930c182cadde2a62ccdd9167537e4d4..9e0226f98d2ce8447a4658644be2a497
      trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_inflight_gen_batches": 3})
  
 diff --git a/tests/trainer/test_multi_trajectories_advantage_on_cpu.py b/tests/trainer/test_multi_trajectories_advantage_on_cpu.py
-index 1c303c9db19068db459ca290a5b6aaeff6f0c242..3f874604588967aa8af6761a991b8cfd3d04efce 100644
+index 1c303c9db19068db459ca290a5b6aaeff6f0c242..64ac0627fe9934ab071c8a708dea811297b09aa5 100644
 --- a/tests/trainer/test_multi_trajectories_advantage_on_cpu.py
 +++ b/tests/trainer/test_multi_trajectories_advantage_on_cpu.py
 @@ -14,6 +14,7 @@
@@ -299,24 +301,24 @@ index 1c303c9db19068db459ca290a5b6aaeff6f0c242..3f874604588967aa8af6761a991b8cfd
 +        data=data,
 +        batch_keys=["prompt_a_0_0", "prompt_a_0_1", "prompt_a_1_0"],
 +        adv_estimator=AdvantageEstimator.GRPO_LENGTH_PENALTY,
-+        config=OmegaConf.create({"length_penalty_coeff": 1.0}),
++        config=OmegaConf.create({"length_penalty_coeff": 3.0}),
 +    )
 +
-+    # the final outputs shaped 1/3 and 1, a group of successes centered on its mean 2/3
-+    assert result.batch["advantages"][:, 0].tolist() == pytest.approx([-1 / 3, -1 / 3, 1 / 3])
++    # the final outputs shaped 2 and 4, a group of successes centered on its mean 3
++    assert result.batch["advantages"][:, 0].tolist() == pytest.approx([-1.0, -1.0, 1.0])
 diff --git a/verl/trainer/config/algorithm.py b/verl/trainer/config/algorithm.py
-index 5e37f8eacf51beec42bc6d3d093c4d4eb4875429..302f3642e9c8176e5d5083653c10dd784a774261 100644
+index 5e37f8eacf51beec42bc6d3d093c4d4eb4875429..f1222ae5f81f743b8f543d9a330753e7993ab863 100644
 --- a/verl/trainer/config/algorithm.py
 +++ b/verl/trainer/config/algorithm.py
 @@ -750,3 +750,6 @@ class AlgoConfig(BaseConfig):
      # gdpo_reward_weights: per-dimension weights for aggregation (default: equal weights).
      gdpo_reward_keys: Optional[list[str]] = None
      gdpo_reward_weights: Optional[list[float]] = None
-+    # grpo_length_penalty settings: the exponent of a success's generated tokens over those of its group's shortest
-+    # success (a success r times as long keeps r ** -length_penalty_coeff of its reward), required by that estimator.
++    # grpo_length_penalty settings: K, in generated tokens: a success of L tokens is rewarded 1 + K / L instead of 1.
++    # Required by that estimator; 0 leaves every success's reward at 1.
 +    length_penalty_coeff: Optional[float] = None
 diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
-index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dcd33cd801 100644
+index afa86c25ba370c45dbf84b2597876ab817485fca..987dea57f80c46ba762cfc0590cf3335292ba874 100644
 --- a/verl/trainer/ppo/core_algos.py
 +++ b/verl/trainer/ppo/core_algos.py
 @@ -20,6 +20,7 @@ implement PPO-like algorithms.
@@ -335,7 +337,7 @@ index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dc
  
  
  ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
-@@ -468,6 +470,103 @@ def compute_gdpo_outcome_advantage(
+@@ -468,6 +470,96 @@ def compute_gdpo_outcome_advantage(
      return advantages, advantages
  
  
@@ -347,7 +349,7 @@ index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dc
 +        config: (AlgoConfig) algorithm settings
 +
 +    Returns:
-+        coeff: the exponent of a success's generated tokens over those of its group's shortest success
++        coeff: K, the generated tokens of a success whose reward the length penalty doubles
 +    """
 +    coeff = None if config is None else config.get("length_penalty_coeff", None)
 +    if coeff is None or not (math.isfinite(coeff) and coeff >= 0):
@@ -359,25 +361,18 @@ index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dc
 +
 +def apply_length_penalty(rewards: torch.Tensor, lengths: torch.Tensor, coeff: float) -> torch.Tensor:
 +    """
-+    Shape the rewards of one group by the length penalty: a success's reward (exactly 1.0) becomes
-+    max(1, L / L_min) ** -coeff, L the tokens it generated and L_min those of the group's shortest success; the other
-+    rewards stay as they are.
++    Shape outcome rewards by the length penalty: a success's reward (exactly 1.0) becomes 1 + K / L, L the tokens it
++    generated and K ``coeff``; the other rewards stay as they are.
 +
 +    Args:
-+        rewards: (group_size,) outcome rewards
-+        lengths: (group_size,) generated tokens of each response
-+        coeff: the penalty's exponent; 0 leaves the rewards as they are
++        rewards: (bs,) outcome rewards
++        lengths: (bs,) generated tokens of each response
++        coeff: K; 0 leaves the rewards as they are
 +
 +    Returns:
-+        shaped rewards: (group_size,)
++        shaped rewards: (bs,)
 +    """
-+    successes = rewards == 1.0
-+    if not successes.any():
-+        return rewards
-+
-+    lengths = lengths.to(rewards.dtype)
-+    shortest = lengths[successes].min()
-+    return torch.where(successes, (lengths / shortest).clamp(min=1.0) ** -coeff, rewards)
++    return torch.where(rewards == 1.0, 1.0 + coeff / lengths.to(rewards.dtype), rewards)
 +
 +
 +@register_adv_est(AdvantageEstimator.GRPO_LENGTH_PENALTY)  # or simply: @register_adv_est("grpo_length_penalty")
@@ -411,7 +406,7 @@ index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dc
 +    coeff = get_length_penalty_coeff(config)
 +    norm_adv_by_std_in_grpo = config.get("norm_adv_by_std_in_grpo", True)
 +    rewards = token_level_rewards.sum(dim=-1)
-+    lengths = response_mask.sum(dim=-1)
++    shaped = apply_length_penalty(rewards, response_mask.sum(dim=-1), coeff)
 +    scores = torch.zeros_like(rewards)
 +
 +    id2rows = defaultdict(list)
@@ -422,14 +417,14 @@ index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dc
 +            id2rows[index[i]].append(i)
 +        for idx in id2rows:
 +            rows = torch.tensor(id2rows[idx], device=rewards.device)
-+            shaped = apply_length_penalty(rewards[rows], lengths[rows], coeff)
++            group = shaped[rows]
 +            if len(rows) == 1:
-+                scores[rows] = shaped
++                scores[rows] = group
 +                continue
 +
-+            centered = shaped - shaped.mean()
++            centered = group - group.mean()
 +            if norm_adv_by_std_in_grpo and not bool((rewards[rows] == 1.0).all()):
-+                centered = centered / (shaped.std() + epsilon)
++                centered = centered / (group.std() + epsilon)
 +            scores[rows] = centered
 +        scores = scores.unsqueeze(-1) * response_mask
 +

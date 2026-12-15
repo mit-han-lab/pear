@@ -80,9 +80,9 @@ TRAINER_NNODES=8 ROLLOUT_NNODES=16 SIM_NNODES=8 CKPT=<run 3>/ckpt/global_step_<s
 ```
 
 A new `RUN` starts from `CKPT`, which stays in stage 3's run; an existing one resumes from its own last checkpoint.
-Within a group, a success's reward becomes `max(1, L / L_min) ** -coeff`, where `L` is the tokens it generated and
-`L_min` those of the group's shortest success, so that of two successes the shorter one is reinforced more. A group
-whose rollouts all succeed is then trained on its lengths alone.
+A success's reward becomes `1 + K / L`, where `L` is the tokens it generated and `K` is `LENGTH_PENALTY_COEFF`, so
+that of two successes the shorter one is reinforced more. A group whose rollouts all succeed is then trained on its
+lengths alone.
 
 ## Evaluate
 
