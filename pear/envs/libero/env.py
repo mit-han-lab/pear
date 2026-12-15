@@ -69,6 +69,12 @@ class LiberoEnv(StatelessEnv):
     # LIBERO benchmark object per suite (instruction, bddl file, init states), process-wide
     _benchmark_by_suite: dict[str, Any] = {}
 
+    @classmethod
+    def is_fatal_error(cls, exc: Exception) -> bool:
+        """MuJoCo/Mesa EGL offscreen framebuffer exhaustion (0x8cdd) poisons the process's GL context permanently."""
+        message = str(exc)
+        return type(exc).__name__ == "FatalError" or "0x8cdd" in message or "Offscreen framebuffer" in message
+
     def __init__(self, suite: str, task_id: int, trial_id: int) -> None:
         if suite not in self.MAX_STEP_N_BY_SUITE:
             raise ValueError(f"unknown suite {suite!r}; known: {sorted(self.MAX_STEP_N_BY_SUITE)}")
