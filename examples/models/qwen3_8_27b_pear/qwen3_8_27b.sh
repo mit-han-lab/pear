@@ -10,8 +10,6 @@
 # the base model on the Hugging Face Hub and its revision, which scripts/download_model.sh downloads
 MODEL_REPO=Qwen/Qwen3.8-27B
 MODEL_REVISION=1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
-# the weights unless the recipe set MODEL: the base model as scripts/download_model.sh downloads it
-MODEL=${MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}
 # the model's answer parser, registered under rollout.multi_turn.format
 MODEL_MODULES=pear.models.qwen3_5.tool_parser
 # sessions a replica keeps generating, refilled as groups finish
@@ -25,6 +23,26 @@ model_image_tokens() {
   local rows=$((($2 + token_px / 2) / token_px))
   echo $((columns * rows))
 }
+
+if [ "${1:-}" = tinker ]; then
+  MODEL_ARGS=(
+    tinker.base_model="$MODEL_REPO:peft:262144"
+    tinker.model_revision="$MODEL_REVISION"
+    tinker.renderer=qwen3_8_xhigh_reasoning
+    'tinker.think_end=</think>'
+  )
+  if [ -n "${MODEL:-}" ]; then
+    if [[ "$MODEL" != tinker://*/weights/* ]]; then
+      echo "MODEL must be a Tinker training checkpoint: tinker://.../weights/..." >&2
+      exit 1
+    fi
+    MODEL_ARGS+=(tinker.load_checkpoint_path="$MODEL")
+  fi
+  MODEL_ROLLOUT_ARGS=()
+  MODEL_TRAINING_ARGS=(actor_rollout_ref.actor.optim.lr=1e-5)
+  return
+fi
+MODEL=${MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}
 
 # 4 x GB300 per machine: two TP2 replicas per rollout machine on vLLM's own prefix cache, the actor as FSDP 4 x Ulysses
 # SP 4 with FlashAttention-4. One FSDP shard group per machine keeps FSDP and Ulysses traffic on its NVLink, the
