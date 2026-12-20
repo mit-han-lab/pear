@@ -2,6 +2,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from pear.utils.file_utils import append_line, write_text_atomically
 from repository import REPO
 
@@ -25,6 +27,45 @@ def test_an_atomic_write_replaces_the_file_and_leaves_no_temporary_one(tmp_path)
 
     assert path.read_text() == "new"
     assert sorted(file.name for file in tmp_path.iterdir()) == ["numbers.json"]
+
+
+def test_overlapping_atomic_writes_each_publish_their_own_text(tmp_path, monkeypatch):
+    path = tmp_path / "numbers.json"
+    replace = os.replace
+
+    def finish_another_write_first(source, destination):
+        monkeypatch.setattr(os, "replace", replace)
+        write_text_atomically(path, "second")
+        assert path.read_text() == "second"
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", finish_another_write_first)
+    write_text_atomically(path, "first")
+
+    assert path.read_text() == "first"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_failed_atomic_write_leaves_the_original_file_alone(tmp_path):
+    path = tmp_path / "numbers.json"
+    path.write_text("old")
+
+    with pytest.raises(UnicodeEncodeError):
+        write_text_atomically(path, "\ud800")
+
+    assert path.read_text() == "old"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_failed_replace_removes_the_temporary_file(tmp_path):
+    destination = tmp_path / "directory"
+    destination.mkdir()
+
+    with pytest.raises(OSError):
+        write_text_atomically(destination, "new")
+
+    assert destination.is_dir()
+    assert list(tmp_path.iterdir()) == [destination]
 
 
 def test_an_appended_line_follows_the_lines_before_it(tmp_path):
