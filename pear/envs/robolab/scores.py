@@ -167,17 +167,19 @@ class RoboLabBenchmarkScores:
         self, run_dir: str, last_calls: dict[str, dict], action_counts: collections.Counter, records_state: str
     ) -> list[dict]:
         """A run's ended episodes from its logs alone, printed with ``records_state`` (why not from its records): each
-        EPISODE_END line (its task, end and actions) matched to a uid of the tool's calls with that task, as many
-        actions and, for RoboLab's ends, an end of RoboLab's; the uids left were still running when the run stopped,
-        and are counted apart (``unfinished_counts``)."""
-        free_uids = collections.defaultdict(list)  # (task, actions, ended by RoboLab) -> uids
+        EPISODE_END line matched to a uid of the tool's calls by task, action count, whether RoboLab ended the
+        episode and whether it succeeded; the uids left were still running when the run stopped, and are counted
+        apart (``unfinished_counts``)."""
+        free_uids = collections.defaultdict(list)
         for uid, call in last_calls.items():
-            free_uids[(call["env"]["task"], action_counts[uid], call["env_end_reason"] is not None)].append(uid)
+            reason = call["env_end_reason"]
+            free_uids[(call["env"]["task"], action_counts[uid], reason is not None, reason == "success")].append(uid)
 
         episodes = []
         for record, line_n in self.episode_ends(run_dir):
+            key = (record["task"], record["executed_steps"], record["end_reason"] == EndReason.ENV, record["success"])
             for _ in range(line_n):
-                uid = free_uids[(record["task"], record["executed_steps"], record["end_reason"] == EndReason.ENV)].pop()
+                uid = free_uids[key].pop()
                 episodes.append(
                     {
                         "task": record["task"],
