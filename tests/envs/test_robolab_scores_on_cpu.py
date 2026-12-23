@@ -156,6 +156,22 @@ def test_a_run_that_stopped_before_its_records_is_scored_from_its_logs(task_tabl
     assert len(lines) == 7  # the two tasks with an ended episode, each on its line
 
 
+def test_log_recovery_keeps_progress_with_the_failed_episode_at_equal_action_counts(task_table, tmp_path):
+    run = Run(tmp_path / "stopped")
+    task = "BananaInBowlTask"
+    run.episode("won", task, 2, "success", 1.0)
+    run.episode("lost", task, 2, "time_limit", 0.5)
+    run.end(task, 2, "env", True)
+    run.end(task, 2, "env", False)
+    args = argparse.Namespace(runs=[str(run.path)], task_table=str(task_table), json=None)
+    scorer = RoboLabBenchmarkScores(args)
+
+    episodes = scorer.episodes(str(run.path))
+
+    assert scorer.scores(episodes) == {"won": 1, "episodes": 2, "sr": 50.0, "score": 75.0}
+    assert [episode["env_end"] for episode in episodes] == ["success", "time_limit"]
+
+
 def test_an_evaluation_without_its_summary_is_called_unfinished_and_scored_from_its_logs(
     task_table, stopped_run, capsys
 ):
