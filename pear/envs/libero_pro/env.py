@@ -138,6 +138,13 @@ class LiberoProEnv(StatelessEnv):
         # a task under one perturbation
         return f"{env_args['suite']}/task_{env_args['task_id']}/{env_args['perturbation']}"
 
+    @classmethod
+    def is_fatal_error(cls, exc: Exception) -> bool:
+        """MuJoCo/Mesa EGL offscreen framebuffer exhaustion (0x8cdd) poisons the process's GL context permanently."""
+        message = str(exc)
+
+        return type(exc).__name__ == "FatalError" or "0x8cdd" in message or "Offscreen framebuffer" in message
+
     def rollout(self, history: list[list[float]], action: dict[str, Any] | None) -> EnvResult:
         """Replays ``history`` (native actions) unrendered from the episode's initial state and carries out ``action``
         (None: the initial observation) within the suite's step budget."""
