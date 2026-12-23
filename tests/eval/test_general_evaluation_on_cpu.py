@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,8 +21,6 @@ class Reviews:
 
     @staticmethod
     def write(run_dir: Path, benchmark: str, score_of) -> None:
-        path = run_dir / benchmark / "reviews" / "model" / f"{benchmark}.jsonl"
-        path.parent.mkdir(parents=True)
         reviews = [
             {
                 "sample_score": {
@@ -32,7 +31,25 @@ class Reviews:
             for sample in range(SAMPLES)
             for _ in range(REPEATS)
         ]
+        Reviews.write_rows(run_dir, benchmark, reviews)
+
+    @staticmethod
+    def write_rows(run_dir: Path, benchmark: str, reviews: list[dict], *, subset: str | None = None) -> None:
+        stem = benchmark if subset is None else f"{benchmark}_{subset}"
+        path = run_dir / benchmark / "reviews" / "model" / f"{stem}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(review) + "\n" for review in reviews))
+
+    @staticmethod
+    def row(group_id: int, value: float, *, sample_id: int | None = None, index: int | None = None) -> dict:
+        return {
+            **({"index": index} if index is not None else {}),
+            "sample_score": {
+                "group_id": group_id,
+                **({"sample_id": sample_id} if sample_id is not None else {}),
+                "score": {"main_score_name": "acc", "value": {"acc": value}},
+            },
+        }
 
 
 class Replica:
@@ -69,6 +86,50 @@ def test_the_comparison_pairs_the_samples_two_runs_share(tmp_path, capsys):
     # a means 0.5 and b 0.75; half the paired differences are +0.5, so the bootstrap interval lies above 0
     assert words[1] == "50.0" and "75.0" in words and "+25.0" in words and line.endswith(f"* {SAMPLES}")
     assert RunComparison.sample_scores(str(tmp_path / "a"), "ifbench")["ifbench.jsonl:1"] == 1.0
+
+
+def test_the_comparison_cli_does_not_count_replayed_reviews_as_repeats(tmp_path):
+    final = [
+        Reviews.row(group, value, sample_id=group * 2 + value, index=group * 2 + value)
+        for group in range(2)
+        for value in range(2)
+    ]
+    stale = [Reviews.row(group, 1, sample_id=group * 2, index=group * 2) for group in range(2)]
+    Reviews.write_rows(tmp_path / "a", "ifbench", stale + final, subset="default")
+    Reviews.write_rows(tmp_path / "b", "ifbench", final, subset="default")
+    result = subprocess.run(
+        [sys.executable, "-m", "pear.eval.general", "compare", "--a", str(tmp_path / "a"), "--b", str(tmp_path / "b")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    line = next(line for line in result.stdout.splitlines() if line.startswith("ifbench"))
+    assert line.split() == ["ifbench", "50.0", "±", "0.0", "50.0", "±", "0.0", "+0.0", "[", "+0.0,", "+0.0]", "2"]
+
+
+def test_repeated_review_ids_are_local_to_a_group_and_subset(tmp_path):
+    Reviews.write_rows(
+        tmp_path,
+        "ifbench",
+        [
+            Reviews.row(0, 0, sample_id=7),
+            Reviews.row(0, 1, sample_id=7),
+            Reviews.row(0, 0, sample_id=8),
+            Reviews.row(1, 0, sample_id=7),
+            Reviews.row(2, 1, index=0),
+            Reviews.row(2, 0, index=0),
+            Reviews.row(2, 1),
+            Reviews.row(2, 0),
+        ],
+        subset="default",
+    )
+    Reviews.write_rows(tmp_path, "ifbench", [Reviews.row(0, 1, sample_id=7)], subset="second")
+    assert RunComparison.sample_scores(str(tmp_path), "ifbench") == {
+        "ifbench_default.jsonl:0": 0.5,
+        "ifbench_default.jsonl:1": 0.0,
+        "ifbench_default.jsonl:2": 1 / 3,
+        "ifbench_second.jsonl:0": 1.0,
+    }
 
 
 def test_the_router_answers_from_a_live_replica_past_one_that_refuses_the_connection():
