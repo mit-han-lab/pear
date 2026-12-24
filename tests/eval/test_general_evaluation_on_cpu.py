@@ -74,6 +74,16 @@ class Replica:
         return web.json_response({"replica": self.name, "path": request.path_qs})
 
 
+@pytest.mark.parametrize("confidence, label", [(0.95, "95%"), (0.925, "92.5%")])
+def test_the_interval_label_uses_the_configured_confidence(confidence, label, tmp_path, capsys):
+    config = {"bootstrap": {"samples": 100, "seed": 0, "confidence": confidence}, "benchmarks": {}}
+    RunComparison(config, str(tmp_path / "a"), str(tmp_path / "b"), ("a", "b")).run()
+
+    header, legend = capsys.readouterr().out.splitlines()
+    assert f"{label} CI (paired bootstrap)" in header
+    assert f"the {label} interval" in legend
+
+
 def test_the_comparison_pairs_the_samples_two_runs_share(tmp_path, capsys):
     Reviews.write(tmp_path / "a", "ifbench", lambda sample: float(sample % 2))
     Reviews.write(tmp_path / "b", "ifbench", lambda sample: float(sample % 2) * 0.5 + 0.5)  # +0.5 where a scored 0
