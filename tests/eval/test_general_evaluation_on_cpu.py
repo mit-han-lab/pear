@@ -5,10 +5,11 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
-from aiohttp import ClientSession, web
+from aiohttp import ClientPayloadError, ClientSession, web
 
 from pear.eval.general import BenchmarkRun, DatasetDirectory, DatasetDownload, GeneralEvaluation, Router, RunComparison
 
@@ -130,6 +131,29 @@ def test_repeated_review_ids_are_local_to_a_group_and_subset(tmp_path):
         "ifbench_default.jsonl:2": 1 / 3,
         "ifbench_second.jsonl:0": 1.0,
     }
+
+
+def test_the_router_retries_a_replica_that_drops_the_body_after_sending_headers():
+    router = Router(["first", "second"], port=0)
+    router.inflight_request_n["http://second"] = 1
+    request = MagicMock(method="POST", path_qs="/v1/chat/completions", headers={})
+    request.read = AsyncMock(return_value=b"{}")
+    broken, live = MagicMock(), MagicMock()
+    broken.__aenter__.return_value.read = AsyncMock(side_effect=ClientPayloadError("incomplete body"))
+    live.__aenter__.return_value = MagicMock(
+        read=AsyncMock(return_value=b"complete"), status=200, content_type="application/json"
+    )
+    router.session = MagicMock()
+    router.session.request.side_effect = [broken, live]
+
+    response = asyncio.run(router.proxy(request))
+
+    assert response.status == 200 and response.body == b"complete"
+    assert [call.args[1] for call in router.session.request.call_args_list] == [
+        "http://first/v1/chat/completions",
+        "http://second/v1/chat/completions",
+    ]
+    assert router.inflight_request_n == {"http://first": 0, "http://second": 1}
 
 
 def test_the_router_answers_from_a_live_replica_past_one_that_refuses_the_connection():

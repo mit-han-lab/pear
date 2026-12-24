@@ -10,7 +10,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import yaml
-from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, TCPConnector, web
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientSession, ClientTimeout, TCPConnector, web
 
 
 class Router:
@@ -62,7 +62,7 @@ class Router:
                 ) as response:
                     payload = await response.read()
                     return web.Response(body=payload, status=response.status, content_type=response.content_type)
-            except ClientConnectionError as exc:
+            except (ClientConnectionError, ClientPayloadError) as exc:
                 print(f"{replica}: {exc!r} (attempt {attempt + 1})", flush=True)
             finally:
                 self.inflight_request_n[replica] -= 1
