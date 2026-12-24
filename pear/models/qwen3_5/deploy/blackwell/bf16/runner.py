@@ -16,7 +16,7 @@ from vllm.v1.worker.gpu.sample import sampler as vllm_sampler
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler as vllm_rejection
-from vllm.v1.worker.workspace import use_workspace_lane
+from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
 from pear.models.qwen3_5.deploy.blackwell.bf16.draft.speculator import ProposalLaunch
 from pear.models.qwen3_5.deploy.blackwell.bf16.extension import BlackwellBf16Extension
@@ -96,11 +96,14 @@ class TopKLogProbs:
             ranks,
         )
 
+        is_on_device = isinstance(cu_num_logits, torch.Tensor)  # the requests' bounds: adaptive verification's
+
         return LogprobsTensors(
             logprob_token_ids=token_ids,
             logprobs=logprobs,
             selected_token_ranks=ranks,
-            cu_num_generated_tokens=cu_num_logits,
+            cu_num_generated_tokens=None if is_on_device else cu_num_logits,
+            cu_num_generated_tokens_tensor=cu_num_logits if is_on_device else None,
         )
 
 
@@ -117,9 +120,13 @@ class SpecSampler:
             rejection_sampler is None
             or input_batch.num_reqs != 1
             or rejection_sampler.synthetic_conditional_rates is not None
+            or rejection_sampler.fly_window_size
+            or rejection_sampler.watermark_key is not None
         ):
             return False
-        if rejection_sampler.use_block_verification or speculator is None:
+        if rejection_sampler.use_block_verification or speculator is None or speculator.draft_logits is None:
+            return False
+        if runner.adaptive_verification is not None or runner.masked_token_ids is not None:
             return False
         if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= NT:
             return False
@@ -127,10 +134,12 @@ class SpecSampler:
         sampler, req_idx = rejection_sampler.sampler, int(input_batch.idx_mapping_np[0])
         if sampler.sampling_states.temperature.np[req_idx] != 1.0 or not self.is_only_top_p(sampler, req_idx):
             return False
-        if sampler.compute_nans:
+        if sampler.compute_nans or sampler.trace_replay_state is not None:
+            return False
+        if speculator.draft_logits.row_mapping is not None:  # rows of a rank's share of the requests
             return False
 
-        draft_logits = speculator.draft_logits
+        draft_logits = speculator.draft_logits.values
 
         return (
             sampler.sampling_states.max_num_logprobs(input_batch.idx_mapping_np) == NO_LOGPROBS
@@ -146,12 +155,20 @@ class SpecSampler:
     def is_only_top_p(sampler: Sampler, req_idx: int) -> bool:
         """Whether the request's logits processing (vLLM's Sampler.add_request) is at most top-p."""
         states, budget = sampler.sampling_states, sampler.thinking_budget_state
+        for processor in sampler.logits_processors:
+            if hasattr(processor, "use_logit_bias"):
+                is_active = processor.use_logit_bias[req_idx]
+            elif hasattr(processor, "use_penalty"):
+                is_active = processor.use_penalty[req_idx]
+            elif hasattr(processor, "num_bad_words"):
+                is_active = processor.num_bad_words.np[req_idx] > 0
+            else:  # a custom processor
+                is_active = True
+            if is_active:
+                return False
 
         return not (
-            sampler.logit_bias_state.use_logit_bias[req_idx]
-            or sampler.penalties_state.use_penalty[req_idx]
-            or sampler.bad_words_state.num_bad_words.np[req_idx] > 0
-            or (budget.enabled and budget.use_thinking_budget[req_idx])
+            (budget.enabled and budget.use_thinking_budget[req_idx])
             or states.min_p.np[req_idx] != 0.0
             or states.top_k.np[req_idx] != states.vocab_size
         )
@@ -163,7 +180,7 @@ class SpecSampler:
         states = runner.rejection_sampler.sampler.sampling_states
 
         return dict(
-            draft=runner.speculator.draft_logits[req_idx].data_ptr(),
+            draft=runner.speculator.draft_logits.values[req_idx].data_ptr(),
             seed=states.seeds.gpu[req_idx : req_idx + 1].data_ptr(),
             logits_indices=input_batch.logits_indices.data_ptr(),
             input_ids=input_batch.input_ids.data_ptr(),
@@ -197,16 +214,24 @@ class LaunchedOutput(AsyncOutput):
     ) -> None:
         T = sampler_output.sampled_token_ids.shape[1]
         self.model_runner_output, self.sampler_output = model_runner_output, sampler_output
-        self.num_sampled_tokens, self.routed_experts, self._has_fault = sampler_output.num_sampled, None, None
+        self.num_sampled_tokens = sampler_output.num_sampled
+        # what V2's get_output reads of features a launched step does not have
+        self.pending_aux_output, self.take_kv_transfer_results = None, None
+        self.num_drafted_tokens_per_req_np, self.num_verified_tokens_per_req_np = None, None
+        self._has_fault, self._has_fault_gpu = None, None
         self.step, self.slot, self.seq, self.is_copied = step, slot, None, False
         host_ring = step.ss_host
         self.sampled_token_ids = host_ring["sampled"][slot, :T].view(1, T).numpy()
         self.logprobs_tensors = None
-        self.num_nans, self.sampling_mask_tensors, self.routed_experts_cpu = None, None, None
+        self.num_nans, self.sampling_mask_tensors = None, None
         self.num_sampled_tokens_np = host_ring["num_sampled"][slot : slot + 1].numpy()
         self.prompt_logprobs_dict = {
             req_id: None if logprobs is None else logprobs.to_cpu_nonblocking()
             for req_id, logprobs in model_runner_output.prompt_logprobs_dict.items()
+        }
+        self.prompt_token_id_logprobs_dict = {
+            req_id: logprobs.to("cpu", non_blocking=True)
+            for req_id, logprobs in model_runner_output.prompt_token_id_logprobs_dict.items()
         }
         self.copy_event = torch.cuda.Event(blocking=True)  # recorded by copy_slot only
 
@@ -356,6 +381,8 @@ class DecodeLaunch:
 
             # the step's logits [T, V]: vLLM's sampler or rejection sampler
             logits, cls.pending_logits = cls.pending_logits, None
+            if self.masked_token_ids is not None:
+                logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
             if input_batch.num_draft_tokens == 0:
                 sample_output = self.sampler(logits, input_batch)
             else:
@@ -411,8 +438,8 @@ class DecodeLaunch:
                 f"{n} tokens scheduled ({len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))} drafts)",
             )
         cached_reqs = scheduler_output.scheduled_cached_reqs
-        if req_id not in cached_reqs.req_ids or req_id in cached_reqs.resumed_req_ids:
-            return None, "a resumed or uncached request"
+        if req_id not in cached_reqs.req_ids:
+            return None, "an uncached request"
         req_idx = runner.req_states.req_id_to_index[req_id]
         if (
             cached_reqs.num_computed_tokens[cached_reqs.req_ids.index(req_id)]
@@ -426,6 +453,7 @@ class DecodeLaunch:
     def launch(cls, runner: GPUModelRunner, scheduler_output: SchedulerOutput, req_id: str) -> None:
         """Run vLLM's bookkeeping of the step, then its launch, and leave the runner's state for sample_tokens."""
         cls.retire_pending(runner, scheduler_output)
+        runner.draft_tokens_handler.begin_step(scheduler_output)
         runner.update_pp_decode_requests()
         runner.finish_requests(scheduler_output)
         runner.free_states(scheduler_output)
@@ -442,7 +470,7 @@ class DecodeLaunch:
         else:
             batch_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=T, num_reqs=1)
             # the tokens: last sample, drafts
-            input_batch = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc)
+            input_batch = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras=0)
             runner.block_tables.gather_block_tables(
                 input_batch.idx_mapping, num_reqs_padded=input_batch.num_reqs_after_padding
             )
@@ -451,7 +479,7 @@ class DecodeLaunch:
         # M-RoPE's delta, OP_GDNT's record parity and the committed count of the step before
         pos = int(runner.req_states.num_computed_tokens_np[req_idx])
         rope_state = runner.model_state.rope_state
-        delta = int(rope_state.prefill_delta.np[req_idx]) if rope_state is not None and rope_state.has_delta else 0
+        delta = int(rope_state.prefill_delta.np[req_idx]) if rope_state is not None else 0
         parity = cls.gdnt_parities.get(req_id)
         cls.gdnt_parities[req_id] = 0 if parity is None else 1 - parity
         num_accepted = getattr(runner.model_state, "num_accepted_tokens_gpu", None)
@@ -515,9 +543,11 @@ class DecodeLaunch:
             slot_mappings_by_layer=None,
             hidden_states=cls.step.hidden[:T],
             aux_hidden_states=[residual[:T] for residual in cls.step.aux] or None,
+            dp_sync_state=None,
             finished_req_ids=scheduler_output.finished_req_ids,
             ec_connector_output=None,
-            routed_experts=None,
+            cudagraph_stats=None,
+            num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
         )
 
     @classmethod
@@ -603,7 +633,7 @@ class DecodeLaunch:
             num_computed_tokens_np=num_computed, prefill_len_np=state.prefill_len_np,
             num_computed_prefill_tokens_np=state.num_computed_prefill_tokens_np,
             is_prefilling_np=state.is_prefilling_np,
-            has_prefill=False, max_seq_len_np=None, input_ids=input_buffers.input_ids[:T],
+            has_prefill=False, decode_graph_eligible=True, max_seq_len_np=None, input_ids=input_buffers.input_ids[:T],
             positions=input_buffers.positions[:T], is_padding=input_buffers.is_padding[:T],
             logits_indices=constants["logits_indices"], cu_num_logits=constants["cu_num_logits"],
             cu_num_logits_np=bounds, has_structured_output_reqs=scheduler_output.has_structured_output_requests,
@@ -650,11 +680,14 @@ class DecodeLaunch:
             runner.req_states.num_computed_tokens.gpu,
             runner.req_states.prompt_len.np,
         )
+        prompt_token_id_logprobs_dict = runner.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+            runner.model.compute_logits, hidden_states, input_batch, runner.req_states.prompt_len.np
+        )
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
-            req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
             sampled_token_ids=None,
             prompt_logprobs_dict=prompt_logprobs_dict,
+            prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
         )
         async_output = LaunchedOutput(model_runner_output, sampler_output, cls.step, cls.ring_slot)
         cls.pending_launch = dict(
@@ -665,8 +698,12 @@ class DecodeLaunch:
             output=async_output,
         )
 
+        # V2's order: the transfers' results now, the saves once the draft has written its KV cache
+        model_runner_output.kv_connector_output = runner.kv_connector.post_forward(
+            execute_state.finished_req_ids, defer_finalize=True
+        )
         mm_inputs = None
-        if runner.speculator.supports_mm_inputs:
+        if runner.speculator.supports_mm_inputs and runner.model_state.supports_mm_inputs:
             mm_inputs = runner.model_state.gather_mm_embeddings(input_batch, draft_lookahead=1)
         # V2's post_update is the next launch's OP_PREV (or a vLLM step's sync); the next launch reads the committed
         # counts from the ring slot
@@ -674,15 +711,14 @@ class DecodeLaunch:
             input_batch.idx_mapping, num_sampled, runner.req_states.num_computed_tokens.gpu
         )
         states = runner.sampler.sampling_states
-        spec_hidden_states = hidden_states  # as V2: a model may override the drafter's hidden states
-        if hasattr(runner.model, "get_mtp_target_hidden_states"):
-            spec_hidden_states = runner.model.get_mtp_target_hidden_states()[: hidden_states.shape[0]]
-        with use_workspace_lane(runner._draft_workspace_lane):
+        num_spec_tokens = execute_state.num_spec_tokens_to_schedule
+        runner.speculator.prepare_propose(input_batch, num_sampled, num_rejected, runner.sampler)
+        with runner.draft_context():
             draft_tokens = runner.speculator.propose(
                 input_batch,
                 execute_state.attn_metadata,
                 execute_state.slot_mappings_by_layer,
-                spec_hidden_states,
+                get_drafter_hidden_states(runner.model, hidden_states),
                 aux_hidden_states,
                 num_sampled,
                 num_rejected,
@@ -691,9 +727,10 @@ class DecodeLaunch:
                 states.temperature.gpu,
                 states.seeds.gpu,
                 mm_inputs=mm_inputs,
+                num_speculative_tokens=num_spec_tokens,
             )
-        runner.draft_tokens_handler.set_draft_tokens(input_batch, draft_tokens)
-        model_runner_output.kv_connector_output = runner.kv_connector.post_forward(execute_state.finished_req_ids)
+        runner.draft_tokens_handler.set_draft_tokens(input_batch, draft_tokens[:, :num_spec_tokens])
+        runner.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = execute_state.ec_connector_output
 
         return async_output

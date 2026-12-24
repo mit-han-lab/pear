@@ -7,15 +7,14 @@ speculative:  # a DFlash draft's block: the target's token and the draft's propo
   draft_sample_method: probabilistic
 # the family's vLLM classes and patches for one session on one GPU, the decode megakernel among them; null: vLLM's own
 kernels: pear.models.qwen3_5.deploy.deploy_kernels.Qwen3_5DeployKernels
-env:
-  VLLM_USE_V2_MODEL_RUNNER: "1"  # the runner the kernels hook into
 engine:
   # the dtype of what a checkpoint leaves unquantized: embeddings, norms, the Gated DeltaNet's in_proj_a, in_proj_b and
   # conv1d, the vision tower, the KV cache, the activations
   dtype: bfloat16
   max_model_len: 260096  # a session's 4096 prompt tokens and its 256000 response tokens
   max_num_batched_tokens: 8192
-  mamba_cache_mode: align  # prefix caching of the Gated DeltaNet's state, kept at the block boundaries
+  # the decode megakernel keeps the KV cache's addresses from its allocation, which vLLM would grow after its warm-up
+  enable_extensible_kv_cache: false
   # the requests' default sampling, which the decode megakernel's sampler implements: the checkpoint's own (top-k 20)
   # would decode every request on vLLM's sampler
   override_generation_config: {temperature: 1.0, top_k: -1, top_p: 0.95, repetition_penalty: 1.0}

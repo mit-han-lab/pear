@@ -710,8 +710,10 @@ def test_the_server_s_environment_is_its_extra_at_its_own_pins_with_its_cuda_too
     assert installer.calls("uv venv") == ["uv venv --clear --python 3.12.15 WORK/envs/server"]
     assert installer.calls("uv pip") == [
         "uv pip install --python WORK/envs/server/bin/python --constraint TREE/scripts/install/server/constraints.txt"
-        " --override TREE/scripts/install/server/overrides.txt --torch-backend=cu130"
+        " --torch-backend=cu132 --index https://wheels.vllm.ai/3c5c1dcc9ee9f09e5ca1cda07c715c8d315244f7"
         " --find-links https://flashinfer.ai/whl/flashinfer-cubin/ -r TREE/pyproject.toml --extra server",
+        "uv pip install --python WORK/envs/server/bin/python --constraint TREE/scripts/install/server/constraints.txt"
+        " --no-deps --index https://flashinfer.ai/whl/cu130 -r TREE/pyproject.toml --extra server_jit_cache",
         "uv pip install --python WORK/envs/server/bin/python --no-deps -e TREE",
     ]
     # a CUDA_HOME for the kernels' first build: lib64 and the runtime's unversioned library

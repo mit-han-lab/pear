@@ -69,6 +69,14 @@ server = [
     "nvidia-cuda-crt", "nvidia-nvvm", "nvidia-cuda-cccl", "nvidia-cuda-profiler-api", "flashinfer-cubin", "ninja",
     "pytest",
 ]
+# and FlashInfer's prebuilt JIT modules: flashinfer-jit-cache and its packages of the architectures of the machine
+# type's GPUs, a GB300's two (aarch64) or RTX Blackwell's (x86_64), installed without the others it requires
+server_jit_cache = [
+    "flashinfer-jit-cache",
+    "flashinfer-jit-cache-sm100a; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm103a; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f; platform_machine == 'x86_64'",
+]
 # the Claude Code session service (pear/deploy/harness/claude_code), on the machine of the model server: the Agent SDK
 # with the Claude Code CLI its wheel carries, the service's web server and config, the parser of the model server's
 # metrics, the pictures its token counts carry, and the tests

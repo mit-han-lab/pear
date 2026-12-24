@@ -179,9 +179,7 @@ class ModelView:
         language_model = model.language_model
         decoder = language_model.model
         cache_config = runner.cache_config
-        assert cache_config.mamba_cache_mode == "align" and cache_config.enable_prefix_caching, (
-            "the state slots of align mode"
-        )
+        assert cache_config.enable_prefix_caching, "the state slots at the block boundaries"
         kv_cache_config = runner.kv_cache_config
         context = runner.compilation_config.static_forward_context
         group_of = {
@@ -241,8 +239,8 @@ class ModelView:
             )
 
         groups = {layer.core.group for layer in layers}
-        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].kv_cache_spec.block_size
-        assert all(kv_cache_config.kv_cache_groups[group].kv_cache_spec.block_size == block_size for group in groups)
+        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].block_size
+        assert all(kv_cache_config.kv_cache_groups[group].block_size == block_size for group in groups)
         meta = getattr(getattr(runner, "_kv_block_zeroer", None), "_meta", None)
 
         return cls(

@@ -141,12 +141,12 @@ class AttentionCore:
     scale: float
     kv_cache: torch.Tensor  # vLLM's cache of the layer: (kernel blocks, 4 heads, block tokens, k 256 | v 256)
     group: int
-    kb_tokens: int  # the group's kernel block (the block table's ids): 16 tokens (FlashInfer), or the manager block
+    kb_tokens: int  # the group's manager block (the block table's ids): consecutive kernel blocks of the cache
 
     def kv_bytes(self) -> torch.Tensor:
         """The cache's bytes [rows][4 heads][k | v] in its NHD memory order ([kernel blocks][tokens][heads]): an FP8
         e4m3 cache (FlashInfer's) or a bf16 one (FLASH_ATTN's), as the megakernel's build reads it."""
-        assert self.kv_cache.shape[2] == self.kb_tokens, (tuple(self.kv_cache.shape), self.kb_tokens)
+        assert self.kb_tokens % self.kv_cache.shape[2] == 0, (tuple(self.kv_cache.shape), self.kb_tokens)
 
         return Rtx5090Nvfp4Fp8KvExtension.loaded().kv_cache_bytes(
             self.kv_cache, Schedule.ATT_HKV, Schedule.ATT_KV_ROW_ELEMS
@@ -189,9 +189,7 @@ class ModelView:
         language_model = model.language_model
         decoder = language_model.model
         cache_config = runner.cache_config
-        assert cache_config.mamba_cache_mode == "align" and cache_config.enable_prefix_caching, (
-            "the state slots of align mode"
-        )
+        assert cache_config.enable_prefix_caching, "the state slots at the block boundaries"
         kv_cache_config = runner.kv_cache_config
         context = runner.compilation_config.static_forward_context
         group_of = {
@@ -220,7 +218,7 @@ class ModelView:
                     scale=attention.scaling,
                     kv_cache=kv_cache,
                     group=group_of[name],
-                    kb_tokens=int(runner.block_tables.kernel_block_sizes[group_of[name]]),
+                    kb_tokens=int(runner.block_tables.block_sizes[group_of[name]]),
                 )
             else:
                 gdn = layer.linear_attn
@@ -254,7 +252,7 @@ class ModelView:
             )
 
         groups = {layer.core.group for layer in layers if isinstance(layer.core, AttentionCore)}
-        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].kv_cache_spec.block_size
+        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].block_size
 
         return cls(
             layers=layers,

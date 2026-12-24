@@ -77,8 +77,8 @@ struct AttnDesc {       // an OpDesc's 256 bytes (schedule.py ATTN)
   uint32_t group;       // the layer's attention KV cache group (its block-table row: rec_att_bt)
   uint32_t prep_ctr;    // OP_ATTN: OP_ATTN_PREP's counter (the tile with the new tokens waits for it)
   uint32_t sec1, sec2;  // M-RoPE interleaving: section h at i % 3 == 1, i < 3 * sec1; w at i % 3 == 2, i < 3 * sec2
-  uint32_t kb_tokens;   // tokens per kernel block: the block-table row holds kernel-block ids (V2: a manager block of
-                        // block_tokens is block_tokens / kb_tokens consecutive ids), row of position p = id * kb + p % kb
+  uint32_t kb_tokens;   // tokens per entry of the block-table row (V2: manager-block ids, so block_tokens), row of
+                        // position p = id * kb + p % kb
   uint32_t book_ctr;    // OP_BOOK's counter (the step's positions; NO_CTR: none): the pacer's one wait
   uint32_t pad[32];
 };
@@ -99,7 +99,7 @@ __device__ __forceinline__ AttTiles attn_tiles(const AttnDesc& g, uint32_t L, ui
 }
 // the item's tiles
 __device__ __forceinline__ uint32_t attn_ntiles(const AttTiles& at) { return (at.t1 - at.t0 + ATT_UPT - 1) / ATT_UPT; }
-// the cache row of position p (the block table's kernel-block ids)
+// the cache row of position p (the block table's ids, of kb_tokens each)
 __device__ __forceinline__ uint32_t attn_row(const AttnDesc& g, const int32_t* bt, uint32_t p) {
   return (uint32_t)__ldcg(bt + p / g.kb_tokens) * g.kb_tokens + p % g.kb_tokens;
 }

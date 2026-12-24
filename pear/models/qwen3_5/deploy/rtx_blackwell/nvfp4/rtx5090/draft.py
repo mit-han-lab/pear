@@ -69,7 +69,7 @@ class DraftWord(IntEnum):
     DR_NSTEP = 24  # drafts per proposal
     DR_MASK = 25  # the mask token
     DR_VOCAB = 26  # the vocabulary's size
-    DR_KVB = 27  # the kernel block's tokens
+    DR_KVB = 27  # the manager block's tokens
     DR_WINDOW = 28  # the sliding window's left keys
     DR_WORDS = 32  # the draft's words
 
@@ -124,8 +124,7 @@ class DraftView:
     mask_token: int
     vocab: int
     window: int  # the sliding window (tokens)
-    block_tokens: int  # the draft group's manager block
-    kernel_block: int  # its kernel block (the block-table row's ids)
+    block_tokens: int  # the draft group's manager block (the block-table row's ids)
     group: int  # the draft's KV cache group
     max_len: int
 
@@ -146,7 +145,7 @@ class DraftView:
         context = runner.compilation_config.static_forward_context
         layer_names = draft_model.get_draft_kv_cache_layer_names()
         group_id = speculator.draft_kv_cache_group_id
-        kv_cache_spec = speculator.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+        kv_cache_group = speculator.kv_cache_config.kv_cache_groups[group_id]
 
         extension = Rtx5090Nvfp4Fp8KvExtension.loaded()
         layers = []
@@ -160,8 +159,8 @@ class DraftView:
             )
             kv_cache = context[layer_names[i]].kv_cache
             kv_cache = kv_cache[0] if isinstance(kv_cache, (list, tuple)) else kv_cache
-            # the group's kernel block is the cache's
-            assert kv_cache.shape[2] == runner.block_tables.kernel_block_sizes[group_id], tuple(kv_cache.shape)
+            # the block table's ids are the group's manager blocks: consecutive kernel blocks of the cache
+            assert kv_cache_group.block_size % kv_cache.shape[2] == 0, tuple(kv_cache.shape)
             extension.check_kv_scales(context[layer_names[i]])
             layers.append(DraftLayer(
                 in_norm=to_device(layer.input_layernorm.weight),
@@ -184,9 +183,8 @@ class DraftView:
             succ_cb=draft_decoder.candidate_selector.successor_codebook,
             cos_sin=rotary.cos_sin_cache.to(device=device, dtype=torch.bfloat16).contiguous(), layers=layers,
             eps=float(draft_decoder.norm.variance_epsilon), mask_token=int(speculator.parallel_drafting_token_id),
-            vocab=int(speculator.vocab_size), window=int(kv_cache_spec.sliding_window),
-            block_tokens=int(kv_cache_spec.block_size),
-            kernel_block=int(runner.block_tables.kernel_block_sizes[group_id]), group=group_id,
+            vocab=int(speculator.vocab_size), window=int(kv_cache_group.manager_config.params.sliding_window),
+            block_tokens=int(kv_cache_group.block_size), group=group_id,
             max_len=int(speculator.max_model_len),
         )  # fmt: skip
 
@@ -333,7 +331,7 @@ class DraftStep:
             view.mask_token,
             view.vocab,
         )
-        words[DraftWord.DR_KVB], words[DraftWord.DR_WINDOW] = view.kernel_block, view.window - 1
+        words[DraftWord.DR_KVB], words[DraftWord.DR_WINDOW] = view.block_tokens, view.window - 1
 
     @classmethod
     def topk_chunk_of(cls, n: int, device: torch.device) -> int:
@@ -733,11 +731,12 @@ class DraftLaunch:
             next_prefill_tokens,
             temperature,
             seeds,
-            num_tokens_across_dp=None,
+            dp_sync_state=None,
             dummy_run=False,
             skip_attn_for_dummy_run=False,
             mm_inputs=None,
             is_profile=False,
+            num_speculative_tokens=None,
         ):
             if cls.eligible(self, input_batch, aux_hidden_states, num_sampled, dummy_run):
                 # the verify step's launch made the proposal: vLLM's buffers hold it
@@ -760,11 +759,12 @@ class DraftLaunch:
                 next_prefill_tokens,
                 temperature,
                 seeds,
-                num_tokens_across_dp,
+                dp_sync_state,
                 dummy_run,
                 skip_attn_for_dummy_run,
                 mm_inputs,
                 is_profile,
+                num_speculative_tokens,
             )
 
         DFlash2Speculator.propose = propose
@@ -814,9 +814,9 @@ class DraftLaunch:
             temperature=temperature.data_ptr() + temperature.element_size() * req_idx,
             block_table=block_table.data_ptr() + block_table.stride(0) * block_table.element_size() * req_idx,
             draft_tokens=speculator.draft_tokens.data_ptr(),
-            draft_logits=speculator.draft_logits[req_idx].data_ptr(),
-            cached_cand=speculator._cached_candidate_ids[req_idx].data_ptr(),
-            sel_scores=speculator._selector_scores.data_ptr(),
+            draft_logits=speculator.draft_logits.values[req_idx].data_ptr(),
+            cached_cand=speculator.candidate_sampler.cached_candidate_ids[req_idx].data_ptr(),
+            sel_scores=speculator.candidate_sampler.scores.data_ptr(),
         )
 
     @classmethod

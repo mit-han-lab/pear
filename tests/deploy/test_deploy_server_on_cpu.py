@@ -3,7 +3,12 @@ import os
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig
+from vllm import SamplingParams
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.utils.hashing import sha256
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.request import Request
 
 from pear.deploy.server.main import DeployServer
 from pear.deploy.server.worker_extension import DeployWorkerExtension
@@ -116,3 +121,28 @@ def test_a_worker_installs_the_kernels_the_server_named(monkeypatch):
     DeployWorkerExtension(vllm_config=vllm_config)
 
     assert RecordingKernels.worker_configs == [vllm_config]
+
+
+def test_decode_hashes_both_images_in_a_block_as_the_next_turn_s_prefill_does(monkeypatch):
+    # vLLM's own hashing, which its 0.28.0 got wrong: it hashed a block completed during decode with only the last of
+    # its images, and the next turn missed that block and those after it in the prefix cache
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"root", raising=False)
+
+    def request(length: int) -> Request:
+        return Request(
+            request_id="turn",
+            prompt_token_ids=list(range(length)),
+            sampling_params=SamplingParams(),
+            pooling_params=None,
+            mm_features=[
+                MultiModalFeatureSpec(None, "image", "front", PlaceholderRange(offset=4, length=1)),
+                MultiModalFeatureSpec(None, "image", "wrist", PlaceholderRange(offset=5, length=2)),
+            ],
+            block_hasher=kv_cache_utils.get_request_block_hasher(4, sha256),
+        )
+
+    decoded = request(7)
+    decoded.append_output_token_ids([7, 8, 9, 10, 11])
+
+    assert len(decoded.block_hashes) == 3
+    assert decoded.block_hashes == request(12).block_hashes

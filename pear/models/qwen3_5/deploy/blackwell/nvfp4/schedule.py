@@ -52,6 +52,7 @@ ATT_KV_HEADS = 4  # the full attention's kv heads
 ATT_Q_HEADS = 24  # the full attention's query heads
 ATT_QKV_ROWS = 14336  # the attention's qkv projection: the queries and their gates, the keys, the values
 ATT_PAGE = 64  # tokens per attention page (attention.cuh ATT_PAGE): one kernel block of the cache, or two of 32 tokens
+ATT_FP8_BLOCK_TOKENS = (16, 32, 64, 128, 256, 512, 1024)  # tokens per kernel block of an FP8 cache (FlashInfer's)
 ATT_ROW_BYTES = 1024  # one token's k | v of a kv head (bf16 256 + 256)
 ATT_NT = 8  # tokens per step at most (attention.cuh ATT_NT)
 ATT_PO_BLOCK = ATT_NT * 64  # bf16 values per partial block: [tokens][64 dims] (attention.cuh ATT_PO_BLOCK)
@@ -671,15 +672,13 @@ class Schedule:
         OP_ATTN_COMBINE, which publishes o_proj's FP8 operand (act_of_ctr); returns the combine's counter."""
         assert kv_cache.is_contiguous()
         # tokens per kernel block: 64, or 32 when 64 does not divide vLLM's block size (800 tokens at 3 drafts per step);
-        # an FP8 e4m3 cache: rows of 512 bytes, kernel blocks of 16 (vLLM's 1648-token blocks at 7 drafts per step), 32
-        # or 64 tokens, each one TMA box of its rows
+        # an FP8 e4m3 cache: rows of 512 bytes, kernel blocks of 16 to 1024 tokens (128 in vLLM's 1664-token blocks at 7
+        # drafts per step), each one TMA box of its rows, or one per page of them
         block_tokens = kv_cache.shape[2]
         is_fp8 = kv_cache.dtype == torch.float8_e4m3fn
         assert is_fp8 == self.is_kv_fp8, f"a {kv_cache.dtype} KV cache, the megakernel built for the other"
         assert kv_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
-        assert block_tokens in ((ATT_PAGE // 4, ATT_PAGE // 2, ATT_PAGE) if is_fp8 else (ATT_PAGE // 2, ATT_PAGE)), (
-            "kernel blocks"
-        )
+        assert block_tokens in (ATT_FP8_BLOCK_TOKENS if is_fp8 else (ATT_PAGE // 2, ATT_PAGE)), "kernel blocks"
         assert tuple(kv_cache.shape[1:]) == (ATT_KV_HEADS, block_tokens, ATT_ROW_BYTES // 2), "kernel blocks"
         row_bytes = ATT_ROW_BYTES // 2 * kv_cache.element_size()
         assert self.acc[src]["fmt"] == AccFmt.F32, "the attention core reads the qkv sums as fp32"
@@ -688,7 +687,8 @@ class Schedule:
         assert n_splits <= ATT_MAX_SPLITS
 
         rows = kv_cache.shape[0] * ATT_KV_HEADS * block_tokens
-        tmap = BlackwellNvfp4Extension.ops().make_tmap(kv_cache, rows, row_bytes, block_tokens).to(self.device)
+        tmap = BlackwellNvfp4Extension.ops().make_tmap(kv_cache, rows, row_bytes, min(block_tokens, ATT_PAGE))
+        tmap = tmap.to(self.device)
         # the FP8 cache's kernel blocks of 16 tokens: a 4D map too, one box over a head's 4 consecutive kernel blocks
         tmap4 = None
         if is_fp8 and block_tokens == ATT_PAGE // 4:

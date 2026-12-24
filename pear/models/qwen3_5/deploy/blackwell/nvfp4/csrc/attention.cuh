@@ -22,7 +22,8 @@ constexpr int ATT_OUT = ATT_HQ * ATT_D;                // 6144: the attention's 
 // kind::f8f6f4 (K = 32 per MMA). The softmax by .16x32bx2 TMEM accesses: a quadrant's rows live in its lanes 0..11
 // (R <= 48), so thread t takes the row of lane t % 16 and 16 of its warp's 32 keys of the page; O's rescale follows
 // the page's P (its wait for the previous P V overlaps P's computation), in one access.
-constexpr int ATT_PAGE = 64;                           // tokens per page (a ring item of 2 stages): 1, 2 or 4 kernel blocks
+constexpr int ATT_PAGE = 64;                           // tokens per page (a ring item of 2 stages): 4, 2 or 1 kernel
+                                                       // blocks, or a part of one
 constexpr uint32_t ATT_SLOTS = 2;                      // ring stages per page
 constexpr uint32_t ATT_ROWB = 512;                     // bytes per cache row (one token of one kv head: k | v)
 #else
@@ -215,18 +216,18 @@ __device__ __forceinline__ void attn_range(const AttnDesc& g, const int32_t* rec
 // desc field at each use.
 
 // the first row of logical kernel block kb (1 << kbs tokens), kv head h, in the cache viewed as [rows][1024 bytes]: its
-// physical block from group grp's device row (the V2 runner's, kernel-block ids) or the host-copied table (kbm kernel
-// blocks per entry)
+// physical block from group grp's device row (the V2 runner's) or the host-copied table, both of manager-block ids (kbm
+// consecutive kernel blocks per entry)
 __device__ __forceinline__ uint32_t attn_kb_row(uint32_t kbm, uint32_t grp, const int32_t* rec, uint32_t kb, uint32_t h,
                                                 uint32_t kbs) {
-  uint32_t pkb;
+  const uint32_t mb = kb / kbm, sub = kb % kbm;
+  uint32_t pmb;
   if (rec_i32(rec, SR_FLAGS) & REC_FLAG_POS_ON_DEVICE) {
-    pkb = (uint32_t)__ldg(rec_att_bt(rec, (int)grp) + kb);
+    pmb = (uint32_t)__ldg(rec_att_bt(rec, (int)grp) + mb);
   } else {
-    const uint32_t mb = kb / kbm, sub = kb % kbm;
-    pkb = (uint32_t)rec_i32(rec, SR_BT + mb) * kbm + sub;
+    pmb = (uint32_t)rec_i32(rec, SR_BT + mb);
   }
-  return (pkb * ATT_HKV + h) << kbs;
+  return ((pmb * kbm + sub) * ATT_HKV + h) << kbs;
 }
 // the partial block of (query head qh, quarter qd of its dims, split s), and the m, l of (query head, split, token)
 __device__ __forceinline__ uint8_t* attn_po(uint8_t* po, uint32_t ns, uint32_t qh, uint32_t qd, uint32_t s) {
@@ -470,15 +471,17 @@ __device__ __forceinline__ void produce_attn(const Instr& in, const AttnDesc& g,
 #if MK_KV_FP8
   const void* tmap4 = reinterpret_cast<const void*>(g.tmap4);
   // the first rows of the page's kernel blocks (nkb = 64 >> kb_shift of them: 4 at 16-token blocks, which may lie in
-  // two manager blocks), each loaded as one box of its rows per dim half into the stage's image
+  // two manager blocks), or its first row in a block of more tokens (nkb = 1), each loaded as one box of its rows per
+  // dim half into the stage's image
   const uint32_t kbm = g.kb_per_mb, grp = g.group, kbs = g.kb_shift;
-  const uint32_t nkb = (uint32_t)ATT_PAGE >> kbs;
+  const uint32_t nkb = max((uint32_t)ATT_PAGE >> kbs, 1u);
   // the rows looked up 8 pages at a time by the warp's 32 lanes (lane: page base + lane / 4, kernel block lane % 4),
   // one batch ahead (8 pages of loads in flight: the block table's chain of loads off the page loop), read by shuffles
   const uint32_t lane = threadIdx.x & 31;
   auto lookup = [&](uint32_t base) -> uint32_t {
     const uint32_t p = base + lane / 4, i = lane & 3;
-    return (p < pg1 && i < nkb) ? attn_kb_row(kbm, grp, rec, p * nkb + i, h, kbs) : 0u;
+    const uint32_t tok = p * ATT_PAGE + (i << kbs);
+    return (p < pg1 && i < nkb) ? attn_kb_row(kbm, grp, rec, tok >> kbs, h, kbs) + (tok & ((1u << kbs) - 1u)) : 0u;
   };
   uint32_t rb_cur = pg0 < pg1 ? lookup(pg0) : 0u, rb_nxt = pg0 + 8 < pg1 ? lookup(pg0 + 8) : 0u;
   for (uint32_t pg = pg0; pg < pg1; pg++) {

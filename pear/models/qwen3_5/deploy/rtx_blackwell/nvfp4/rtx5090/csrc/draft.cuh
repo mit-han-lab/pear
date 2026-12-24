@@ -70,7 +70,7 @@ static_assert(sizeof(DraftDesc) == 256, "DraftDesc layout");
 __device__ __forceinline__ int64_t dr_pos(uint32_t t) {
   return reinterpret_cast<const volatile int64_t*>(rec_u64(SR_DR + DR_POS))[t];
 }
-// the draft cache row of position p (the group's block-table row: kernel-block ids), -1: the null block (no write)
+// the draft cache row of position p (the group's block-table row: manager-block ids), -1: the null block (no write)
 __device__ __forceinline__ int64_t dr_row(int64_t p) {
   const int32_t* bt = reinterpret_cast<const int32_t*>(rec_u64(SR_DR + DR_BT));
   const uint32_t kvb = (uint32_t)rec_i32(nullptr, SR_DR + DR_KVB);

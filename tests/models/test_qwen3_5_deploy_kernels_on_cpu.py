@@ -31,11 +31,10 @@ from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import (
 )
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import DecodeStep as Nvfp4DecodeStep
 from pear.models.qwen3_5.deploy.deploy_kernels import Qwen3_5DeployKernels
-from pear.models.qwen3_5.deploy.gpu_backend import DeployGpuBackend, Nvfp4CheckpointMixin
+from pear.models.qwen3_5.deploy.gpu_backend import DeployGpuBackend
 from pear.models.qwen3_5.deploy.memory_plan import MemoryPlan
 from pear.models.qwen3_5.deploy.rtx_blackwell.gpu_backend import (
     Rtx5090Nvfp4Fp8KvDeployGpuBackend,
-    RtxBlackwellDeployGpuBackend,
     RtxBlackwellNvfp4DeployGpuBackend,
     RtxPro6000Nvfp4Bf16KvDeployGpuBackend,
     RtxPro6000Nvfp4Fp8KvDeployGpuBackend,
@@ -65,7 +64,7 @@ class EngineConfig:
     def of(
         tp: int = 1,
         max_num_seqs: int = 1,
-        is_v2_runner: bool = True,
+        has_extensible_kv_cache: bool = False,
         draft_method: str | None = DeployGpuBackend.DRAFT_METHOD,
         draft_tokens: int = BlackwellDeployGpuBackend.DRAFT_TOKENS,
         draft_sample_method: str = DeployGpuBackend.DRAFT_SAMPLE_METHOD,
@@ -94,8 +93,8 @@ class EngineConfig:
                 cache_dtype=cache_dtype,
                 mamba_ssm_cache_dtype=mamba_cache_dtype,
                 calculate_kv_scales=calculates_kv_scales,
+                enable_extensible_kv_cache=has_extensible_kv_cache,
             ),
-            use_v2_model_runner=is_v2_runner,
             speculative_config=speculative_config if draft_method is not None else None,
         )
 
@@ -110,7 +109,7 @@ class EngineConfig:
         (DeviceCapability(10, 0), {}, None),  # B200: the kernels are built for sm_103a
         (GB300, {"tp": 2}, None),
         (GB300, {"max_num_seqs": 2}, None),
-        (GB300, {"is_v2_runner": False}, None),
+        (GB300, {"has_extensible_kv_cache": True}, None),  # its views move after the kernels keep their addresses
         (GB300, {"draft_sample_method": "greedy"}, None),
         (GB300, {"quantization": {"quant_method": "fp8"}}, None),
         (GB300, {"cache_dtype": "bfloat16"}, BlackwellNvfp4Bf16KvDeployGpuBackend),
@@ -293,15 +292,6 @@ def test_a_paired_ops_split_puts_a_pair_in_at_most_two_parts(total, pair_stages,
     assert max(parts_of_pair.values()) <= 2
 
 
-def test_the_server_switches_on_the_runner_the_kernels_hook(monkeypatch):
-    monkeypatch.setattr(current_platform, "get_device_capability", lambda device_id=0: GB300)
-    monkeypatch.delenv(DeployGpuBackend.V2_MODEL_RUNNER_ENV, raising=False)
-
-    Qwen3_5DeployKernels.configure_server({}, 1, 8192)
-
-    assert os.environ[DeployGpuBackend.V2_MODEL_RUNNER_ENV] == "1"
-
-
 def test_on_gb300_the_engine_compiles_its_graphs_anew(monkeypatch):
     monkeypatch.setattr(current_platform, "get_device_capability", lambda device_id=0: GB300)
     monkeypatch.delenv(DeployGpuBackend.COMPILE_CACHE_ENV, raising=False)
@@ -355,31 +345,7 @@ def test_the_family_deploy_config_names_the_familys_classes():
     assert pkgutil.resolve_name(config.kernels) is Qwen3_5DeployKernels
     assert issubclass(Qwen3_5DeployKernels, DeployKernels)
     assert config.engine.compilation_config.cudagraph_mode == "FULL_AND_PIECEWISE"
-    assert config.env[DeployGpuBackend.V2_MODEL_RUNNER_ENV] == "1"
-
-
-@pytest.mark.parametrize(
-    "gpu_backend, megakernels",
-    [
-        (BlackwellNvfp4Bf16KvDeployGpuBackend, BlackwellDeployGpuBackend),
-        (BlackwellNvfp4Fp8KvDeployGpuBackend, BlackwellDeployGpuBackend),
-        (Rtx5090Nvfp4Fp8KvDeployGpuBackend, RtxBlackwellDeployGpuBackend),
-    ],
-    ids=["gb300", "gb300_fp8_kv", "rtx5090"],
-)
-@pytest.mark.parametrize("linear_backend", ["auto", "cutlass"])
-def test_an_nvfp4_backend_picks_its_prefill_gemms_unless_the_engine_names_them(
-    monkeypatch, gpu_backend, megakernels, linear_backend
-):
-    # the GPU's install loads the megakernel and patches vLLM: not on a CPU
-    monkeypatch.setattr(megakernels, "install", classmethod(lambda cls, vllm_config: None))
-    monkeypatch.setattr(gpu_backend.extension, "load", classmethod(lambda cls: None))
-    vllm_config = types.SimpleNamespace(kernel_config=types.SimpleNamespace(linear_backend=linear_backend))
-
-    gpu_backend.install(vllm_config)
-
-    expected = Nvfp4CheckpointMixin.LINEAR_BACKEND if linear_backend == "auto" else linear_backend
-    assert vllm_config.kernel_config.linear_backend == expected
+    assert config.engine.enable_extensible_kv_cache is False
 
 
 class ModelViewStandIn:
@@ -430,10 +396,12 @@ def test_the_decode_step_takes_a_draft_that_reads_its_decoder_layers(step_class,
     [
         (torch.bfloat16, 64, (), True),
         (torch.bfloat16, 16, (), False),  # bf16: kernel blocks of a page
-        (torch.float8_e4m3fn, 16, (), True),  # FP8: of a quarter, a half or a whole page
+        (torch.float8_e4m3fn, 16, (), True),  # FP8: of a quarter, a half or a whole page, or of several
         (torch.float8_e4m3fn, 32, (), True),
         (torch.float8_e4m3fn, 64, (), True),
+        (torch.float8_e4m3fn, 128, (), True),
         (torch.float8_e4m3fn, 8, (), False),
+        (torch.float8_e4m3fn, 1664, (), False),  # a manager block that is not split
         (torch.float8_e5m2, 16, (), False),
         (torch.float8_e4m3fn, 64, (torch.bfloat16,), False),  # one dtype for every attention layer
     ],

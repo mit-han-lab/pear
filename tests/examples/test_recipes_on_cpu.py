@@ -244,6 +244,15 @@ def test_on_the_rtx_pro_6000_the_engine_takes_gb300s_window_on_the_models_kv_cac
     assert not engine.get("attention_config", {}).get("use_trtllm_attention", False)
 
 
+def test_on_the_rtx_pro_6000_no_attention_is_flash_attn_s():
+    # vLLM's own choice for a bf16 KV cache, and its draft's apart from its target's; its PTX needs a newer driver
+    config = ServerRecipeConfig.of("rtxpro6000")
+
+    assert config.engine.attention_config.backend == "FLASHINFER"
+    assert config.speculative.attention_backend == "FLASHINFER"
+    assert config.engine.mm_encoder_attn_backend == "TORCH_SDPA"
+
+
 def test_a_gpu_without_engine_arguments_stops_the_server():
     with pytest.raises(MissingConfigException, match="gpu/a100"):
         ServerRecipeConfig.of("a100")

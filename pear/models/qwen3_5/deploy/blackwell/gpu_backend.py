@@ -3,19 +3,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum, register_backend
 
 from pear.models.qwen3_5.cuda_extension import CudaExtension
 from pear.models.qwen3_5.deploy.blackwell.bf16.draft.extension import BlackwellBf16DraftExtension
 from pear.models.qwen3_5.deploy.blackwell.bf16.draft.speculator import ProposalLaunch as Bf16ProposalLaunch
 from pear.models.qwen3_5.deploy.blackwell.bf16.runner import DecodeLaunch as Bf16DecodeLaunch
-from pear.models.qwen3_5.deploy.blackwell.common.gdn import (
-    DeployGDNAttention,
-    DeployGDNBackend,
-    DeployGDNMetadataBuilder,
-)
-from pear.models.qwen3_5.deploy.blackwell.common.rope import RopeStaging
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.extension import (
     BlackwellNvfp4Bf16KvDraftExtension,
     BlackwellNvfp4Fp8KvDraftExtension,
@@ -51,13 +43,7 @@ class BlackwellDeployGpuBackend(DeployGpuBackend):
         # draft its verify step runs
         cls.draft_extension.load()
 
-        # through vLLM's extension points: the GDN layer and its metadata builder
-        QwenGatedDeltaNetAttention.register_oot(DeployGDNAttention)
-        register_backend(MambaAttentionBackendEnum.GDN_ATTN, is_mamba=True)(DeployGDNBackend)
-
         # patches of what vLLM offers no extension point for
-        DeployGDNMetadataBuilder.install()
-        RopeStaging.install()
         cls.decode_launch.install()
         cls.proposal_launch.install()
 

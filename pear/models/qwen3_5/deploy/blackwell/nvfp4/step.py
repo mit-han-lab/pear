@@ -8,6 +8,7 @@ import torch
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import (
+    ATT_FP8_BLOCK_TOKENS,
     ATT_KV_HEADS,
     ATT_PAGE,
     ATT_ROW_BYTES,
@@ -191,9 +192,7 @@ class ModelView:
         language_model = model.language_model
         decoder = language_model.model
         cache_config = runner.cache_config
-        assert cache_config.mamba_cache_mode == "align" and cache_config.enable_prefix_caching, (
-            "the state slots of align mode"
-        )
+        assert cache_config.enable_prefix_caching, "the state slots at the block boundaries"
         kv_cache_config = runner.kv_cache_config
         context = runner.compilation_config.static_forward_context
         extension = BlackwellNvfp4Extension.loaded()  # the megakernel's build the caches are read by
@@ -255,8 +254,8 @@ class ModelView:
             )
 
         groups = {layer.core.group for layer in layers}
-        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].kv_cache_spec.block_size
-        assert all(kv_cache_config.kv_cache_groups[group].kv_cache_spec.block_size == block_size for group in groups)
+        block_size = kv_cache_config.kv_cache_groups[next(iter(groups))].block_size
+        assert all(kv_cache_config.kv_cache_groups[group].block_size == block_size for group in groups)
         meta = getattr(getattr(runner, "_kv_block_zeroer", None), "_meta", None)
 
         return cls(
@@ -396,8 +395,8 @@ class DecodeStep:
         if not view.aux_layers or not all(0 < layer_index <= len(view.layers) for layer_index in view.aux_layers):
             return f"the draft's aux layers {view.aux_layers}, not of decoder layers 1..{len(view.layers)}"
 
-        # its attention reads a bf16 cache in kernel blocks of ATT_PAGE tokens, or an FP8 e4m3 one in kernel blocks of a
-        # quarter, a half or a whole page
+        # its attention reads a bf16 cache in kernel blocks of ATT_PAGE tokens, or an FP8 e4m3 one in FlashInfer's
+        # kernel blocks
         kv_dtypes = set()
         for layer in view.layers:
             if isinstance(layer.core, AttentionCore):
@@ -408,8 +407,7 @@ class DecodeStep:
                     if shape != (ATT_KV_HEADS, ATT_PAGE, ATT_ROW_BYTES // 2):
                         return f"attention KV cache blocks {shape} (block size {view.block_size})"
                 elif kv_cache.dtype == torch.float8_e4m3fn:
-                    block_tokens = (ATT_PAGE // 4, ATT_PAGE // 2, ATT_PAGE)
-                    if shape not in [(ATT_KV_HEADS, tokens, ATT_ROW_BYTES // 2) for tokens in block_tokens]:
+                    if shape not in [(ATT_KV_HEADS, tokens, ATT_ROW_BYTES // 2) for tokens in ATT_FP8_BLOCK_TOKENS]:
                         return f"FP8 attention KV cache blocks {shape} (block size {view.block_size})"
                 else:
                     return f"attention KV cache dtype {kv_cache.dtype}"

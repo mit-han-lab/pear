@@ -25,7 +25,7 @@ enum StepRecWord : int {
   SR_POS_PTR = 80,   // [80, 81] uint64 (REC_FLAG_POS_ON_DEVICE): the step's first position, an int32 on the device:
                      // the V2 runner's num_computed_tokens[row] (asynchronous scheduling: SR_POS is an upper bound)
   SR_ATT_BT = 82,    // [82 + 2g, 83 + 2g] uint64: attention KV cache group g's block-table row on the device (int32
-                     // kernel-block ids: the V2 runner's block_tables[g].gpu[row])
+                     // manager-block ids: the V2 runner's block_tables[g].gpu[row])
   SR_SS = 96,        // [96, 108): the spec sampler's step words (spec_sample.cuh SsStepWord)
   SR_BK = 108,       // [108, 112): the step's inputs written by the launch (BookWord)
   SR_DR = 112,       // [112, 144): the draft's proposal (DraftWord)
@@ -41,12 +41,12 @@ enum DraftWord : int {
   DR_POS = 8,          // uint64: the verify step's positions int64 [T] (vLLM's input_batch.positions)
   DR_SEED = 10,        // uint64: the request's seed (int64)
   DR_TEMP = 12,        // uint64: the request's temperature (fp32)
-  DR_BT = 14,          // uint64: the draft's KV cache group's block-table row (kernel-block ids, int32)
+  DR_BT = 14,          // uint64: the draft's KV cache group's block-table row (manager-block ids, int32)
   DR_TOKENS = 16,      // uint64: out draft_tokens [nstep] int64 (the batch's row 0)
   DR_LOGITS = 18,      // uint64: in / out draft_logits [nstep][vocab] fp32 of the request (-inf but its candidates)
   DR_CAND = 20,        // uint64: in / out the request's cached candidates [nstep][TOPK] int64
   DR_SCORES = 22,      // uint64: out the selector's realized rows [nstep][TOPK] fp32 (the batch's row 0)
-  DR_NSTEP = 24, DR_MASK = 25, DR_VOCAB = 26, DR_KVB = 27, DR_WINDOW = 28,  // drafts, mask token, vocab, kernel block
+  DR_NSTEP = 24, DR_MASK = 25, DR_VOCAB = 26, DR_KVB = 27, DR_WINDOW = 28,  // drafts, mask token, vocab, manager block
                                                                              // tokens, the window's left keys
   DR_WORDS = 32
 };
@@ -88,7 +88,7 @@ __device__ __forceinline__ int32_t rec_pos(const int32_t* rec) {
     return *reinterpret_cast<const volatile int32_t*>(rec_u64(SR_POS_PTR));
   return rec_i32(rec, SR_POS);
 }
-// attention KV cache group g's block-table row (kernel-block ids) on the device
+// attention KV cache group g's block-table row (manager-block ids) on the device
 __device__ __forceinline__ const int32_t* rec_att_bt(const int32_t* rec, int g) {
   return reinterpret_cast<const int32_t*>(rec_u64(SR_ATT_BT + 2 * g));
 }

@@ -59,16 +59,18 @@ class ProposalLaunch:
             next_prefill_tokens,
             temperature,
             seeds,
-            num_tokens_across_dp=None,
+            dp_sync_state=None,
             dummy_run=False,
             skip_attn_for_dummy_run=False,
             mm_inputs=None,
             is_profile=False,
+            num_speculative_tokens=None,
         ):
             if cls.is_fused and not dummy_run:  # the step's launch ran the proposal: its drafts are in the buffers
                 cls.is_fused = False
                 return self.draft_tokens[: input_batch.num_reqs]
-            if cls.is_eligible(self, input_batch, aux_hidden_states, dummy_run):
+            # no drafts asked for (0): vLLM's, which stores the context's K / V only
+            if num_speculative_tokens != 0 and cls.is_eligible(self, input_batch, aux_hidden_states, dummy_run):
                 cls.launch(
                     self,
                     input_batch,
@@ -95,11 +97,12 @@ class ProposalLaunch:
                 next_prefill_tokens,
                 temperature,
                 seeds,
-                num_tokens_across_dp,
+                dp_sync_state,
                 dummy_run,
                 skip_attn_for_dummy_run,
                 mm_inputs,
                 is_profile,
+                num_speculative_tokens,
             )
 
         gpu_worker.Worker.initialize_from_config = initialize_from_config
@@ -123,7 +126,7 @@ class ProposalLaunch:
         caches = [extension.kv_cache_of(layers[name]) for name in names]
         for name in names:
             extension.check_kv_scales(layers[name])
-        kv_cache_spec = speculator.kv_cache_config.kv_cache_groups[speculator.draft_kv_cache_group_id].kv_cache_spec
+        kv_cache_group = speculator.kv_cache_config.kv_cache_groups[speculator.draft_kv_cache_group_id]
         weights = DraftWeights.from_vllm(speculator.model, target_model.get_language_model())
         proposal = DraftProposal(
             weights,
@@ -131,8 +134,8 @@ class ProposalLaunch:
             vocab=speculator.vocab_size,
             mask_token=speculator.parallel_drafting_token_id,
             max_model_len=speculator.max_model_len,
-            kv_block=kv_cache_spec.block_size,
-            window=kv_cache_spec.sliding_window,
+            kv_block=kv_cache_group.block_size,
+            window=kv_cache_group.manager_config.params.sliding_window,
             device=speculator.device,
             nstep=speculator.num_speculative_steps,
         )
@@ -185,9 +188,9 @@ class ProposalLaunch:
             states.temperature.gpu.data_ptr(),
             block_table.data_ptr(),
             speculator.draft_tokens.data_ptr(),
-            speculator.draft_logits.data_ptr(),
-            speculator._cached_candidate_ids.data_ptr(),
-            speculator._selector_scores.data_ptr(),
+            speculator.draft_logits.values.data_ptr(),
+            speculator.candidate_sampler.cached_candidate_ids.data_ptr(),
+            speculator.candidate_sampler.scores.data_ptr(),
             step_tensors["instrs"].data_ptr(),
             *[hidden_states.data_ptr() for hidden_states in aux],
         )
@@ -201,8 +204,8 @@ class ProposalLaunch:
             idx_mapping=input_batch.idx_mapping, last_sampled=ring["sampled"][slot],
             next_prefill=runner.req_states.next_prefill_tokens, seeds=states.seeds.gpu,
             temperature=states.temperature.gpu, block_table=block_table, draft_tokens=speculator.draft_tokens,
-            draft_logits=speculator.draft_logits, cached_cand=speculator._cached_candidate_ids,
-            sel_scores=speculator._selector_scores, bonus_row=True,
+            draft_logits=speculator.draft_logits.values, cached_cand=speculator.candidate_sampler.cached_candidate_ids,
+            sel_scores=speculator.candidate_sampler.scores, bonus_row=True,
         )  # fmt: skip
 
         # the step's instruction lists with the proposal's own descriptors, counters and epoch (those of its own launch)
@@ -259,9 +262,9 @@ class ProposalLaunch:
             temperature,
             block_table,
             speculator.draft_tokens,
-            speculator.draft_logits,
-            speculator._cached_candidate_ids,
-            speculator._selector_scores,
+            speculator.draft_logits.values,
+            speculator.candidate_sampler.cached_candidate_ids,
+            speculator.candidate_sampler.scores,
         )
         key = tuple(tensor.data_ptr() for tensor in tensors) + (aux[0].stride(0), input_batch.num_tokens)
         if key != cls.step_args_key:
@@ -280,8 +283,9 @@ class ProposalLaunch:
                 aux=aux, n_ctx=input_batch.num_tokens, positions=input_batch.positions, num_rejected=num_rejected,
                 num_sampled=num_sampled, idx_mapping=input_batch.idx_mapping, last_sampled=last_sampled,
                 next_prefill=next_prefill_tokens, seeds=seeds, temperature=temperature, block_table=block_table,
-                draft_tokens=speculator.draft_tokens, draft_logits=speculator.draft_logits,
-                cached_cand=speculator._cached_candidate_ids, sel_scores=speculator._selector_scores,
+                draft_tokens=speculator.draft_tokens, draft_logits=speculator.draft_logits.values,
+                cached_cand=speculator.candidate_sampler.cached_candidate_ids,
+                sel_scores=speculator.candidate_sampler.scores,
             )  # fmt: skip
             cls.step_args_key = key
 

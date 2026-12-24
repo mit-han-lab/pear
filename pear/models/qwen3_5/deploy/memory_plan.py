@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 import os
-from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
-from vllm.v1.core import kv_cache_utils
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from pear.utils.logging_utils import get_logger
 
 if TYPE_CHECKING:  # annotations only
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 logger = get_logger(__name__, default_level="INFO")  # the plan's placements belong to the server's log
 
@@ -63,30 +63,15 @@ class MemoryPlan:
         """Group vLLM's KV cache layers by the group size of the least padding cost, in place of the size of the
         smallest bucket of same-type layers."""
 
-        def group_layers(kv_cache_spec: dict[str, KVCacheSpec]) -> list[KVCacheGroupSpec]:
-            # vLLM's buckets of mergeable same-type layers (kv_cache_utils._get_kv_cache_groups_uniform_page_size)
-            names_of_spec = defaultdict(list)
-            for name, spec in kv_cache_spec.items():
-                names_of_spec[spec].append(name)
-            buckets, bucket_specs = [], []
-            for spec, names in names_of_spec.items():
-                for bucket, specs in zip(buckets, bucket_specs):
-                    try:
-                        type(specs[0]).merge([*specs, spec])
-                    except (AssertionError, ValueError):
-                        continue
-                    bucket.extend(names)
-                    specs.append(spec)
-                    break
-                else:
-                    buckets.append(list(names))
-                    bucket_specs.append([spec])
+        def group_layers(layer_configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+            # vLLM's buckets of layers that can share a block table
+            buckets = [list(bucket) for bucket in kv_cache_planning._bucket_layers(layer_configs)]
 
             def cost(group_size: int) -> int:
                 padding_cost = 0
-                for names, specs in zip(buckets, bucket_specs):
+                for names in buckets:
                     padding = -(-len(names) // group_size) * group_size - len(names)
-                    is_full_attention = isinstance(specs[0], FullAttentionSpec) and not isinstance(specs[0], MambaSpec)
+                    is_full_attention = issubclass(layer_configs[names[0]].manager_cls, FullAttentionManager)
                     padding_cost += padding * (
                         cls.FULL_ATTENTION_PADDING_COST if is_full_attention else cls.OTHER_PADDING_COST
                     )
@@ -108,9 +93,9 @@ class MemoryPlan:
                 [len(names) for names in buckets],
             )
 
-            return kv_cache_utils.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+            return [KVCacheGroup.from_layers({name: layer_configs[name] for name in names}) for names in grouped_layers]
 
-        kv_cache_utils._get_kv_cache_groups_uniform_page_size = group_layers
+        kv_cache_planning._get_kv_cache_groups_uniform_page_size = group_layers
 
     @classmethod
     def install_host_weights(cls, is_embed_on_host: bool, is_vision_on_host: bool) -> None:
@@ -146,24 +131,23 @@ class MemoryPlan:
     @classmethod
     def install_group_log(cls) -> None:
         """Log each KV cache group's layers, block, page and memory at the model's length."""
-        vllm_get_kv_cache_groups = kv_cache_utils.get_kv_cache_groups
+        vllm_get_kv_cache_groups = kv_cache_planning.get_kv_cache_groups
 
         def get_kv_cache_groups(
-            vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
-        ) -> list[KVCacheGroupSpec]:
-            groups = vllm_get_kv_cache_groups(vllm_config, kv_cache_spec)
+            vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+        ) -> list[KVCacheGroup]:
+            groups = vllm_get_kv_cache_groups(vllm_config, layer_configs)
 
             total_bytes = 0
             for index, group in enumerate(groups):
-                spec = group.kv_cache_spec
-                group_bytes = spec.max_memory_usage_bytes(vllm_config) * len(group.layer_names)
+                group_bytes = group.max_allocated_blocks_per_request(vllm_config) * group.page_size_bytes
                 total_bytes += group_bytes
                 logger.info(
                     "memory plan: KV cache group %d: %s, block %d, page %d, %d layers, %.3f GiB",
                     index,
-                    type(spec).__name__,
-                    spec.block_size,
-                    spec.page_size_bytes,
+                    group.manager_cls.__name__,
+                    group.block_size,
+                    group.page_size_bytes,
                     len(group.layer_names),
                     group_bytes / cls.GIB,
                 )
@@ -171,7 +155,7 @@ class MemoryPlan:
 
             return groups
 
-        kv_cache_utils.get_kv_cache_groups = get_kv_cache_groups
+        kv_cache_planning.get_kv_cache_groups = get_kv_cache_groups
 
     @classmethod
     def to_host(cls, parameter: torch.nn.Parameter) -> None:

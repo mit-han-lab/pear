@@ -35,7 +35,7 @@ enum StepRecWord : int {
   SR_POS_PTR = 80,   // [80, 81] uint64 (REC_FLAG_POS_ON_DEVICE): the step's first position, an int32 on the device:
                      // the V2 runner's num_computed_tokens[row] (asynchronous scheduling: SR_POS is an upper bound)
   SR_ATT_BT = 82,    // [82 + 2g, 83 + 2g] uint64: attention KV cache group g's block-table row on the device (int32
-                     // kernel-block ids: the V2 runner's block_tables[g].gpu[row])
+                     // manager-block ids: the V2 runner's block_tables[g].gpu[row])
   SR_SS = 96,        // [96, 108): the spec sampler's step words (spec_sample.cuh SsStepWord)
   SR_BK = 108,       // [108, 112): the step's inputs written by the launch (BookWord)
   SR_BT = 112,       // the attention layers' block table (manager block ids, host-copied: the one-group synthetic step)
