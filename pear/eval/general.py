@@ -280,7 +280,8 @@ class RunComparison:
                     review = json.loads(line)
                     sample = review.get("sample_score", {})
                     # the repeats of a sample share its group id
-                    key = str(sample.get("group_id", review.get("index")))
+                    group_id = sample.get("group_id")
+                    key = review.get("index") if group_id is None else group_id
                     sample_key = f"{os.path.basename(path)}:{key}"
                     score = sample.get("score", {})
                     value = score.get("main_score_name") and score["value"].get(score["main_score_name"])

@@ -41,7 +41,7 @@ class Reviews:
         path.write_text("".join(json.dumps(review) + "\n" for review in reviews))
 
     @staticmethod
-    def row(group_id: int, value: float, *, sample_id: int | None = None, index: int | None = None) -> dict:
+    def row(group_id: int | None, value: float, *, sample_id: int | None = None, index: int | None = None) -> dict:
         return {
             **({"index": index} if index is not None else {}),
             "sample_score": {
@@ -105,6 +105,17 @@ def test_the_comparison_cli_does_not_count_replayed_reviews_as_repeats(tmp_path)
     )
     line = next(line for line in result.stdout.splitlines() if line.startswith("ifbench"))
     assert line.split() == ["ifbench", "50.0", "±", "0.0", "50.0", "±", "0.0", "+0.0", "[", "+0.0,", "+0.0]", "2"]
+
+
+def test_a_null_group_id_falls_back_to_the_review_index(tmp_path):
+    reviews = [Reviews.row(None, 0, index=3), Reviews.row(None, 1, index=4), Reviews.row(0, 1, index=5)]
+    Reviews.write_rows(tmp_path, "ifbench", reviews)
+
+    assert RunComparison.sample_scores(str(tmp_path), "ifbench") == {
+        "ifbench.jsonl:3": 0.0,
+        "ifbench.jsonl:4": 1.0,
+        "ifbench.jsonl:0": 1.0,
+    }
 
 
 def test_repeated_review_ids_are_local_to_a_group_and_subset(tmp_path):
