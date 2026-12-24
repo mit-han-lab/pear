@@ -29,7 +29,10 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
   if (!fn) {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q;
-    TORCH_CHECK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q) == cudaSuccess && p,
+    // by the signature's version: the toolkit's own may be newer than the driver
+    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q) ==
+                        cudaSuccess &&
+                    p,
                 "cuTensorMapEncodeTiled");
     fn = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
   }

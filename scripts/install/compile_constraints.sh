@@ -25,7 +25,8 @@ case "$ENVIRONMENT" in
     ;;
   server)
     PYTHON_VERSION=$SERVER_PYTHON_VERSION
-    INDEX_ARGS=(--torch-backend "$SERVER_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL")
+    INDEX_ARGS=(--torch-backend "$SERVER_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL"
+      --index "$FLASHINFER_JIT_CACHE_INDEX_URL" --index "$SERVER_VLLM_WHEELS_INDEX_URL")
     ;;
   libero)
     ENVIRONMENT_DIR=$SIM_ENVIRONMENT_DIR

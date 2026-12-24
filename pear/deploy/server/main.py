@@ -7,8 +7,8 @@ from typing import Any
 import hydra
 import uvloop
 from omegaconf import DictConfig, OmegaConf
-from vllm.entrypoints.openai.api_server import run_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+from vllm.entrypoints.launchers.api_server.entry import run_server
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from pear.models.kernels import DeployKernels

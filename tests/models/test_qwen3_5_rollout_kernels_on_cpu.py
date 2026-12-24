@@ -329,8 +329,8 @@ def test_pyproject_s_vllm_plugin_is_the_family_s_registration():
 
 
 def test_the_plugin_s_module_imports_no_gpu_backend():
-    # vLLM loads the plugin in every process of an installation, the model server's older vLLM too: the backends,
-    # written against this vLLM, are imported only where the kernels are on
+    # vLLM loads the plugin in every process of an installation, the model server's own vLLM too: the backends, written
+    # against this vLLM, are imported only where the kernels are on
     backend_packages = ("pear.models.qwen3_5.rollout.blackwell", "pear.models.qwen3_5.rollout.hopper")
     code = (
         "import sys; import pear.models.qwen3_5.rollout.rollout_kernels; "

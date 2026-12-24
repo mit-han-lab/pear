@@ -9,8 +9,11 @@ engine:
   # the largest window whose KV cache, vLLM's speculative Gated DeltaNet pages included, fits beside the weights, the
   # draft, FlashInfer's autotuning at the engine's start and a prefill's working set
   max_model_len: 191168
-  kv_cache_memory_bytes: 8181252096  # 303 KV cache blocks of 1648 tokens; vLLM then ignores gpu_memory_utilization
+  kv_cache_memory_bytes: 8178892800  # 300 KV cache blocks of 1664 tokens; vLLM then ignores gpu_memory_utilization
   gpu_memory_utilization: 0.97  # with no kv_cache_memory_bytes
+  # PyTorch's attention in the vision encoder: vLLM's own choice, flash-attn, brings PTX of CUDA 13.2 on an RTX GPU,
+  # which the driver of an earlier CUDA (580) refuses
+  mm_encoder_attn_backend: TORCH_SDPA
   # the vision encoder's memory profiled at the 512 x 512 frames of a session, not the processor's largest image
   limit_mm_per_prompt: {image: {count: 1016, width: 512, height: 512}}
   compilation_config:

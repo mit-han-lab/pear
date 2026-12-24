@@ -148,18 +148,18 @@ __device__ __forceinline__ void attn_range(const AttnDesc& g, const int32_t* rec
 // desc field at each use.
 
 // the first row of logical kernel block kb (1 << kbs tokens), kv head h, in the cache viewed as [rows][1024 bytes]: its
-// physical block from group grp's device row (the V2 runner's, kernel-block ids) or the host-copied table (kbm kernel
-// blocks per entry)
+// physical block from group grp's device row (the V2 runner's) or the host-copied table, both of manager-block ids (kbm
+// consecutive kernel blocks per entry)
 __device__ __forceinline__ uint32_t attn_kb_row(uint32_t kbm, uint32_t grp, const int32_t* rec, uint32_t kb, uint32_t h,
                                                 uint32_t kbs) {
-  uint32_t pkb;
+  const uint32_t mb = kb / kbm, sub = kb % kbm;
+  uint32_t pmb;
   if (rec_i32(rec, SR_FLAGS) & REC_FLAG_POS_ON_DEVICE) {
-    pkb = (uint32_t)__ldg(rec_att_bt(rec, (int)grp) + kb);
+    pmb = (uint32_t)__ldg(rec_att_bt(rec, (int)grp) + mb);
   } else {
-    const uint32_t mb = kb / kbm, sub = kb % kbm;
-    pkb = (uint32_t)rec_i32(rec, SR_BT + mb) * kbm + sub;
+    pmb = (uint32_t)rec_i32(rec, SR_BT + mb);
   }
-  return (pkb * ATT_HKV + h) << kbs;
+  return ((pmb * kbm + sub) * ATT_HKV + h) << kbs;
 }
 // the partial block of (query head qh, quarter qd of its dims, split s), and the m, l of (query head, split, token)
 __device__ __forceinline__ uint8_t* attn_po(uint8_t* po, uint32_t ns, uint32_t qh, uint32_t qd, uint32_t s) {

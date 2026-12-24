@@ -11,8 +11,8 @@ class Qwen3_5RolloutKernels(RolloutKernels):
     each process the backend of its GPU."""
 
     # the GPU generations' backends, in priority order, as class paths: PEAR's vLLM plugin imports this module in every
-    # vLLM process of an installation, the model server's older vLLM too, and only an engine with the kernels on
-    # imports a backend
+    # vLLM process of an installation, the model server's own vLLM too, and only an engine with the kernels on imports
+    # a backend
     GPU_BACKENDS = (
         "pear.models.qwen3_5.rollout.blackwell.gpu_backend.BlackwellRolloutGpuBackend",
         "pear.models.qwen3_5.rollout.hopper.gpu_backend.HopperRolloutGpuBackend",
@@ -40,7 +40,7 @@ class Qwen3_5RolloutKernels(RolloutKernels):
             ModelRegistry.register_model(VllmGpuBackend.ARCHITECTURE, gpu_backend.model_cls)
             if gpu_backend.draft_model_cls is not None:
                 ModelRegistry.register_model(cls.DRAFT_ARCHITECTURE, gpu_backend.draft_model_cls)
-            # vLLM's registry of speculative methods, which the model server's older vLLM lacks
+            # vLLM's registry of speculative methods, which the model server's own vLLM may lack
             from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 
             register_speculative_method(cls.SPECULATIVE_METHOD, cls.SPECULATOR_CONFIG)

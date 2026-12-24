@@ -1,7 +1,13 @@
 # @package _global_
 # The deploy server's engine arguments on one RTX PRO 6000 (96 GB), composed as +gpu=rtxpro6000: GB300's, without
 # vLLM's TRT-LLM attention kernels (SM100's).
+# No flash-attn, vLLM's own choice for a bf16 KV cache and for the vision encoder: on an RTX GPU it brings PTX of CUDA
+# 13.2, which the driver of an earlier CUDA (580) refuses. The target's attention, the draft's and the encoder's:
 engine:
+  attention_config: {backend: FLASHINFER}
+  mm_encoder_attn_backend: TORCH_SDPA
   kv_cache_dtype: auto  # the model's bf16; fp8_e4m3: the cache as e4m3 at scale 1
   # what the engine takes of the GPU: the decode megakernel's and its draft's buffers live outside it
   gpu_memory_utilization: 0.85
+speculative:
+  attention_backend: FLASHINFER

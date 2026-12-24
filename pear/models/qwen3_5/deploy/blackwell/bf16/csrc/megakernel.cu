@@ -3534,8 +3534,9 @@ torch::Tensor mk_make_tmap(torch::Tensor w, int64_t rows, int64_t row_bytes, int
   static PFN_cuTensorMapEncodeTiled_v12000 enc = nullptr;
   if (!enc) {
     cudaDriverEntryPointQueryResult q;
-    TORCH_CHECK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", reinterpret_cast<void**>(&enc), cudaEnableDefault, &q) ==
-                        cudaSuccess &&
+    // by the signature's version: the toolkit's own may be newer than the driver
+    TORCH_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", reinterpret_cast<void**>(&enc), 12000,
+                                                 cudaEnableDefault, &q) == cudaSuccess &&
                     q == cudaDriverEntryPointSuccess,
                 "cuTensorMapEncodeTiled unavailable");
   }

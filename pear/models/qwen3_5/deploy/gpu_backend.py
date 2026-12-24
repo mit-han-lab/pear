@@ -19,8 +19,6 @@ class DeployGpuBackend(VllmGpuBackend):
 
     tensor_parallel_size = 1
     model_cls = Qwen3_5ForConditionalGeneration  # vLLM's own: the backends patch its runner, not its model
-    # the decode steps hook vLLM's V2 model runner, the one speculative decoding with a DFlash draft runs on
-    V2_MODEL_RUNNER_ENV = "VLLM_USE_V2_MODEL_RUNNER"
     COMPILE_CACHE_ENV = "VLLM_DISABLE_COMPILE_CACHE"  # set: the engine compiles its graphs anew
     # the draft's sampling the kernels implement: a sample of the draft's distribution, whose logits vLLM keeps only for
     # this method (its greedy draft, the argmax, has none)
@@ -39,8 +37,8 @@ class DeployGpuBackend(VllmGpuBackend):
         if max_num_seqs != 1:
             return False, f"its decode step serves one session (max_num_seqs 1), not {max_num_seqs}"
 
-        if not vllm_config.use_v2_model_runner:
-            return False, f"its decode step hooks vLLM's V2 model runner ({cls.V2_MODEL_RUNNER_ENV}=1)"
+        if vllm_config.cache_config.enable_extensible_kv_cache:
+            return False, "its decode step keeps the KV cache's addresses, which enable_extensible_kv_cache moves"
 
         speculative_config = vllm_config.speculative_config
         if speculative_config is None or speculative_config.method != cls.DRAFT_METHOD:
@@ -69,9 +67,7 @@ class DeployGpuBackend(VllmGpuBackend):
 
     @classmethod
     def configure(cls, compilation_config: dict, max_num_seqs: int, max_num_batched_tokens: int) -> None:
-        # the engine processes inherit them; the decode steps run outside vLLM's graphs
-        os.environ[cls.V2_MODEL_RUNNER_ENV] = "1"
-        cls.configure_compile_cache()
+        cls.configure_compile_cache()  # the engine processes inherit it; the decode steps run outside vLLM's graphs
 
     @classmethod
     @abstractmethod
@@ -86,14 +82,11 @@ class DeployGpuBackend(VllmGpuBackend):
 
 
 class Nvfp4CheckpointMixin:
-    """What a deploy GPU backend of ModelOpt's mixed NVFP4 / FP8 export does differently: it reads that checkpoint and
-    picks the GEMMs of vLLM's own steps on it."""
+    """What a deploy GPU backend of ModelOpt's mixed NVFP4 / FP8 export does differently: it reads that checkpoint."""
 
     # the checkpoint the kernels read, by its config.json: ModelOpt's mixed export, NVFP4 MLP and LM head, FP8 attention
     # and Gated DeltaNet projections
     QUANTIZATION = ("modelopt", "MIXED_PRECISION")
-    # the GEMMs of vLLM's own steps (the prefill) on this checkpoint, unless the engine names a linear backend
-    LINEAR_BACKEND = "flashinfer_cutlass"
 
     @classmethod
     def reads_checkpoint(cls, vllm_config: VllmConfig) -> tuple[bool, str | None]:
@@ -103,13 +96,6 @@ class Nvfp4CheckpointMixin:
             return False, f"its kernels read the quantization {cls.QUANTIZATION}, not {quantization}"
 
         return True, None
-
-    @classmethod
-    def install(cls, vllm_config: VllmConfig) -> None:
-        # vLLM reads it as the worker builds the model's linear layers, after the install
-        if vllm_config.kernel_config.linear_backend == "auto":
-            vllm_config.kernel_config.linear_backend = cls.LINEAR_BACKEND
-        super().install(vllm_config)
 
 
 class Fp8KvCacheMixin:
