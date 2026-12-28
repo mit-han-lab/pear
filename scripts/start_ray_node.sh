@@ -12,7 +12,6 @@
 #   export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH=<a file only you can read>
 set -euo pipefail
 
-# resolved: the container of a RoboDojo machine mounts the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 ROLE=${1:?trainer | rollout | robodojo | robolab}
 HEAD_ADDRESS=${2:-} # none: this machine is the head
@@ -69,20 +68,23 @@ configure_gpu_machine() {
   PORT_ARGS=(--min-worker-port="$MIN_WORKER_PORT" --max-worker-port="$MAX_WORKER_PORT")
 }
 
-# A RoboDojo simulator machine, inside the Isaac container: the Apps run the image's
-# Python, the machine's Ray the environment install.sh built for it, at its resolved path, which the container mounts.
+# A RoboDojo simulator machine, without a container: the Apps run Isaac Sim's pip packages in RoboDojo's uv
+# environment, the machine's Ray is the training's.
 configure_robodojo_machine() {
+  local path
   : "${HEAD_ADDRESS:?the address of the head}"
   SIM_RUNTIME_DIR=$(readlink -f "${SIM_RUNTIME_DIR:-$WORK_DIR/robodojo_runtime}")
-  RAY=$(readlink -f "$WORK_DIR/envs/robodojo/bin")/ray
-  ROBODOJO_ROOT=$(readlink -f "${ROBODOJO_ROOT:-$SIM_RUNTIME_DIR/RoboDojo}")
-  export ROBODOJO_ROOT
-  export ROBODOJO_KIT_EXTS_DIR=$SIM_RUNTIME_DIR/kit_exts
+  export ROBODOJO_PYTHON=${ROBODOJO_PYTHON:-$WORK_DIR/envs/robodojo/bin/python}
+  export ROBODOJO_ROOT=${ROBODOJO_ROOT:-$SIM_RUNTIME_DIR/RoboDojo}
   export ROBODOJO_LOCAL_DIR=${ROBODOJO_LOCAL_DIR:-$LOCAL_DIR/robodojo_sim}
-  if [ ! -d "$ROBODOJO_KIT_EXTS_DIR" ]; then
-    echo "$ROBODOJO_KIT_EXTS_DIR is missing"
-    exit 1
-  fi
+  export ROBODOJO_KIT_EXTS_DIR=$SIM_RUNTIME_DIR/kit_exts
+  export ROBODOJO_HOST_LIB_DIR=$SIM_RUNTIME_DIR/host/lib
+  for path in "$ROBODOJO_PYTHON" "$ROBODOJO_ROOT/Assets" "$ROBODOJO_KIT_EXTS_DIR" "$ROBODOJO_HOST_LIB_DIR"; do
+    if [ ! -e "$path" ]; then
+      echo "$path is missing"
+      exit 1
+    fi
+  done
   mkdir -p "$ROBODOJO_LOCAL_DIR"
   if [ -n "${NVIDIA_GRAPHICS_DIR:-}" ]; then
     install_graphics_libraries
@@ -92,9 +94,9 @@ configure_robodojo_machine() {
   offer_simulator_resources
 }
 
-# A driver without its graphics libraries: those of its version (scripts/install.sh robodojo), mounted at
-# NVIDIA_GRAPHICS_DIR, go into the writable container. The container runtime mounts the compute libraries, some of
-# them read-only (libnvidia-gpucomp): only the missing files are copied.
+# A driver without its graphics libraries: those of its version (scripts/install.sh robodojo), in the directory
+# NVIDIA_GRAPHICS_DIR, go into the system's, for which this script runs as root. Only the missing files are copied: of
+# the compute libraries a container's runtime mounts some read-only (libnvidia-gpucomp).
 install_graphics_libraries() {
   local library_dir path
   library_dir=/usr/lib/$(uname -m)-linux-gnu

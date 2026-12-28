@@ -12,6 +12,14 @@ from repository import REPO
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the node start reads the port range of /proc")
 CALLER_UMASK = 0o022  # a caller whose new directories would be open to every user
 GPU_N = 2  # the GPUs the stand-in nvidia-smi lists
+HEAD_ADDRESS = "192.0.2.1:6379"  # of the cluster a simulator machine joins
+# what the start of a RoboDojo machine looks for in the work directory
+ROBODOJO_PATHS = (
+    "envs/robodojo/bin/python",
+    "robodojo_runtime/RoboDojo/Assets",
+    "robodojo_runtime/kit_exts",
+    "robodojo_runtime/host/lib",
+)
 # The programs the node start calls: the machine's nvidia-smi, the training environment's python, which names the
 # directory of its packages, and its ray, which records its arguments instead of starting a node.
 STAND_INS = {
@@ -26,6 +34,7 @@ class NodeStart:
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
+        self.work_dir = directory / "work"
         self.local_dir = directory / "local" / "pear"
         self.ray_record = directory / "ray_arguments"
 
@@ -35,11 +44,12 @@ class NodeStart:
             path.write_text(text)
             path.chmod(0o755)
 
-    def run(self, role: str, **variables: str) -> list[str]:
-        """Starts the head of a cluster as a machine of ``role`` and returns the arguments ray got."""
+    def run(self, role: str, *head_address: str, **variables: str) -> list[str]:
+        """Starts a machine of ``role``, the head of a cluster unless ``head_address`` is given, and returns the
+        arguments ray got."""
         environment = {
             "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
-            "WORK_DIR": str(self.directory / "work"),
+            "WORK_DIR": str(self.work_dir),
             "VERL_ENV": str(self.directory / "env"),
             "LOCAL_DIR": str(self.local_dir),
             "RAY_RECORD": str(self.ray_record),
@@ -47,7 +57,7 @@ class NodeStart:
         }
 
         subprocess.run(
-            ["bash", str(REPO / "scripts/start_ray_node.sh"), role],
+            ["bash", str(REPO / "scripts/start_ray_node.sh"), role, *head_address],
             env=environment,
             umask=CALLER_UMASK,
             check=True,
@@ -85,3 +95,24 @@ def test_a_rollout_machine_registers_its_libero_slots_next_to_its_role(node_star
 
     # what a LIBERO family counts its servers from (server_n of its env class)
     assert json.loads(resources.removeprefix("--resources=")) == {"rollout": GPU_N, "libero": 12}
+
+
+def test_a_robodojo_machine_joins_the_head_with_its_gpus_and_no_cpu_slots(node_start):
+    for path in ROBODOJO_PATHS:
+        (node_start.work_dir / path).mkdir(parents=True)
+
+    arguments = node_start.run("robodojo", HEAD_ADDRESS)
+
+    [resources] = [argument for argument in arguments if argument.startswith("--resources=")]
+    assert {f"--address={HEAD_ADDRESS}", "--num-cpus=0"} <= set(arguments)
+    assert json.loads(resources.removeprefix("--resources=")) == {"robodojo": GPU_N}
+
+
+def test_a_robodojo_machine_without_the_simulator_s_environment_starts_no_ray(node_start):
+    node_start.work_dir.mkdir()
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        node_start.run("robodojo", HEAD_ADDRESS)
+
+    assert error.value.stdout.strip() == f"{node_start.work_dir}/envs/robodojo/bin/python is missing"
+    assert not node_start.ray_record.exists()

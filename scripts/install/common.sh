@@ -172,8 +172,41 @@ install_conda_prefix() {
   echo "$inputs" > "$prefix/.pear_inputs"
 }
 
+# What Isaac Sim assumes a GPU machine has (libGLU and libOpenGL for its MDL SDK, libGL for Kit's renderer, libEGL for
+# NVIDIA's Vulkan driver) and one with only the driver's own libraries lacks, into host/lib of the runtime directory $1:
+# Ubuntu's packages, whose content the checksums of sim/host_debs.sha256 fix, not the archive they come from.
+install_host_libraries() {
+  local runtime_dir=$1
+  local debs=$runtime_dir/downloads/debs
+  # the architecture Ubuntu names the packages and their archive by
+  local deb_arch=amd64
+  local archive_url_name sha256 deb
+
+  if [ "$MACHINE_TYPE" = aarch64 ]; then
+    deb_arch=arm64
+  fi
+  archive_url_name=UBUNTU_ARCHIVE_URL_$deb_arch
+  mkdir -p "$runtime_dir/host/lib" "$debs"
+  grep "_$deb_arch.deb\$" "$INSTALL_DIR/sim/host_debs.sha256" > "$debs/SHA256SUMS"
+  while read -r sha256 deb; do
+    if [ ! -f "$debs/$deb" ]; then
+      download_checked "${!archive_url_name}/$deb" "$sha256" "$debs/$deb"
+    fi
+  done < "$debs/SHA256SUMS"
+  (cd "$debs" && sha256sum --check --quiet SHA256SUMS)
+
+  (
+    UNPACK_DIR=$(mktemp -d)
+    trap 'rm -rf "$UNPACK_DIR"' EXIT
+    while read -r _ deb; do
+      dpkg-deb -x "$debs/$deb" "$UNPACK_DIR"
+    done < "$debs/SHA256SUMS"
+    cp -a "$UNPACK_DIR/usr/lib/$MACHINE_TYPE-linux-gnu/"*.so.* "$runtime_dir/host/lib/"
+  )
+}
+
 # Files of a Hugging Face repository at a revision: $1 model | dataset, $2 the repository, $3 the revision, $4 the
-# destination, then the files (all of them when none is named).
+# destination, then the files, by name or as --include and a pattern (all of them when none is named).
 download_from_hub() {
   local repo_type=$1 repo=$2 revision=$3 destination=$4
 

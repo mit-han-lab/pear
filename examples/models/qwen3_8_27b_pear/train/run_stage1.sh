@@ -8,7 +8,6 @@
 #     RUN=<run dir> bash examples/models/qwen3_8_27b_pear/train/run_stage1.sh
 set -euo pipefail
 
-# resolved: the simulator machines' containers mount the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 cd "$ROOT"
 

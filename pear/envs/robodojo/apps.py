@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import glob
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -18,23 +20,26 @@ class RoboDojoApps:
     machine: each with its own copy of a Kit cache template, sharing the server's store of cooked meshes, its inotify
     shim and its GPUs' MPS daemons."""
 
-    # the Isaac Python's exec wrapper
-    EXEC_ISAAC_PYTHON_PATH = Path(__file__).resolve().with_name("exec_isaac_python.sh")
     NO_INOTIFY_SOURCE_PATH = Path(__file__).with_name("no_inotify.c")  # the Apps' inotify, which never reports a change
     DEVICE = "cpu"  # what an App's Isaac Lab launcher takes as --device
     MAX_CONCURRENT_START_N = 8  # the Apps of a server that may be starting at once
     KIT_CACHE_DIR_NAME = "kit"  # an App's own Kit cache, its portable root
-    # an App's other cache directories, by the variable that names each to its user
+    # Kit's screenshots in it: a directory Kit itself makes has no permissions, and only root could copy or remove it
+    SCREENSHOTS_DIR = f"{KIT_CACHE_DIR_NAME}/data/documents/Kit/shared/screenshots"
+    # an App's other directories of its own, by the variable that names each to its user
     DIRECTORY_BY_VARIABLE = {
+        "HOME": "home",
         "XDG_CACHE_HOME": "xdg_cache",
         "CUDA_CACHE_PATH": "cuda",
         "__GL_SHADER_DISK_CACHE_PATH": "glcache",
         "OPTIX_CACHE_PATH": "optix",
     }
-    DIRECTORY_NAMES = (KIT_CACHE_DIR_NAME, *DIRECTORY_BY_VARIABLE.values())  # an App's own cache directories
-    XDG_RUNTIME_DIR = Path("/tmp/xdg-runtime")  # the Apps' runtime directory
+    DIRECTORY_NAMES = (KIT_CACHE_DIR_NAME, *DIRECTORY_BY_VARIABLE.values())  # an App's own, copied from the warm-up's
     XDG_RUNTIME_DIR_MODE = 0o700  # what the runtime directory's users (NGX among them) require of it
+    # where the NVIDIA driver puts its Vulkan ICD
+    VULKAN_ICD_PATHS = (Path("/etc/vulkan/icd.d/nvidia_icd.json"), Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
     OMP_THREAD_N = 4  # an App's OpenMP threads
+    AARCH64_PRELOAD_GLOB = "/lib/*/libgomp.so.1"  # what isaacsim requires in LD_PRELOAD on aarch64
     # the scene a warm-up builds into its server's Kit cache
     WARM_UP_ENV_ARGS = {
         "task_name": "stack_bowls",
@@ -48,25 +53,32 @@ class RoboDojoApps:
     def __init__(self, context: ServerContext) -> None:
         self.context = context
 
+        self.python = os.environ["ROBODOJO_PYTHON"]  # RoboDojo's uv environment
         self.robodojo_root = Path(os.environ["ROBODOJO_ROOT"])  # the official RoboDojo checkout
-        # Kit extensions the image lacks
+        # the Kit extensions Isaac Sim's packages leave out, and the libraries Isaac Sim assumes the machine has
         self.kit_exts_dir = os.environ["ROBODOJO_KIT_EXTS_DIR"]
+        self.host_lib_dir = os.environ["ROBODOJO_HOST_LIB_DIR"]
         # a store of cooked meshes (a server's mesh_store) its store starts from, optional
         self.mesh_store_template_dir = os.environ.get("ROBODOJO_MESH_STORE_TEMPLATE_DIR")
         self.apps_per_gpu = int(context.config["apps_per_gpu"])  # each hosting one episode
         self.host = socket.gethostname().split(".")[0]
 
-        # the servers' Kit caches, mesh stores and MPS pipes on the machine's own disk (ROBODOJO_LOCAL_DIR): the
-        # container's /tmp is an overlay held in memory, which the Apps' episodes need; named by the server's GPUs: a
+        # the servers' Kit caches, mesh stores and MPS pipes on the machine's own disk, named by the server's GPUs: a
         # server started on them later clears what this one leaves
         self.local_dir = Path(os.environ["ROBODOJO_LOCAL_DIR"]) / f"gpu{'-'.join(str(gpu) for gpu in context.gpu_ids)}"
         # one store of cooked collision meshes for the server's Apps: an App that starts takes over what ended Apps
         # cooked (a layout's first build cooks its objects' convex decompositions)
         self.mesh_store_dir = self.local_dir / "mesh_store"
+        self.xdg_runtime_dir = self.local_dir / "xdg_runtime"  # the Apps' runtime directory
         # the Apps' inotify, in place of two kernel instances per App (Kit's audio plugin, omniclient's file provider)
         self.no_inotify_library_path = self.local_dir / "libno_inotify.so"
 
         self.gpu_uuid_by_index = self.gpu_uuids()  # by the NVML index, which Ray's GPU ids are
+
+        vulkan_icd_paths = [path for path in self.VULKAN_ICD_PATHS if path.is_file()]
+        if not vulkan_icd_paths:
+            raise RuntimeError(f"no NVIDIA Vulkan ICD at {[str(path) for path in self.VULKAN_ICD_PATHS]}")
+        self.vulkan_icd_path = vulkan_icd_paths[0]
 
     def setup_apps(self) -> tuple[list[SimulatorProcess], int]:
         """Sets up the server's resources and returns its Apps with how many of them may start at once."""
@@ -81,7 +93,7 @@ class RoboDojoApps:
         else:
             self.mesh_store_dir.mkdir()
         self.build_no_inotify(self.no_inotify_library_path)
-        self.XDG_RUNTIME_DIR.mkdir(mode=self.XDG_RUNTIME_DIR_MODE, parents=True, exist_ok=True)
+        self.xdg_runtime_dir.mkdir(mode=self.XDG_RUNTIME_DIR_MODE)
 
         # every App starts from its own copy of one Kit cache, which a warm-up fills by building a scene
         return self._apps(self._warm_up()), self.MAX_CONCURRENT_START_N
@@ -89,6 +101,8 @@ class RoboDojoApps:
     def variables(self, gpu: int, app_dir: Path, mps_daemon: MPSDaemon | None) -> dict[str, str]:
         """The variables of an App on GPU ``gpu`` whose own directory is ``app_dir`` (and the MPS daemon ``mps_daemon``,
         if any)."""
+        libgomp_paths = glob.glob(self.AARCH64_PRELOAD_GLOB) if platform.machine() == "aarch64" else []
+
         return {
             **(mps_daemon.variables() if mps_daemon else os.environ),
             "CUDA_VISIBLE_DEVICES": self.gpu_uuid_by_index[gpu],
@@ -96,11 +110,11 @@ class RoboDojoApps:
             "PYTHONPATH": f"{self.robodojo_root}:{self.robodojo_root}/XPolicyLab",
             "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_NUM_THREADS": str(self.OMP_THREAD_N),
-            "XDG_RUNTIME_DIR": str(self.XDG_RUNTIME_DIR),
-            "ACCEPT_EULA": "Y",
+            "XDG_RUNTIME_DIR": str(self.xdg_runtime_dir),
             "OMNI_KIT_ACCEPT_EULA": "YES",
-            # exec_isaac_python.sh preloads Kit's libcarb ahead of it
-            "LD_PRELOAD": str(self.no_inotify_library_path),
+            "LD_LIBRARY_PATH": self.host_lib_dir,
+            "LD_PRELOAD": ":".join([*libgomp_paths, str(self.no_inotify_library_path)]),
+            "VK_ICD_FILENAMES": str(self.vulkan_icd_path),
         }
 
     def context_args(self, gpu: int, app_dir: Path) -> list[str]:
@@ -116,9 +130,8 @@ class RoboDojoApps:
         # renders on the same card that CUDA_VISIBLE_DEVICES=<UUID> exposes
         kit_args += f" --/renderer/multiGpu/enabled=false --/renderer/activeGpu={gpu} --/physics/cudaDevice=0"
         kit_args += " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
-        # the Kit extensions the image lacks come from a local folder: pulled from
-        # NVIDIA's extension registry at every App start, they would collide in the container's shared ov data folder,
-        # where Apps start together; the registry stays off
+        # the Kit extensions Isaac Sim's packages leave out come from a local folder: NVIDIA's extension registry, from
+        # which every App would pull them at its start, stays off
         kit_args += f" --ext-folder {self.kit_exts_dir} --/app/extensions/registryEnabled=false"
 
         return [
@@ -136,12 +149,12 @@ class RoboDojoApps:
         """Fills the Kit cache the Apps start from (its template) by building one scene (WARM_UP_ENV_ARGS) in a process
         of its own on the server's first GPU, and returns it; raises RuntimeError if the build failed."""
         template, gpu = self.local_dir / "template", self.context.gpu_ids[0]
-        for name in self.DIRECTORY_NAMES:
+        for name in (*self.DIRECTORY_NAMES, self.SCREENSHOTS_DIR):
             (template / name).mkdir(parents=True)
         process = SimulatorProcess(
             f"{self.host}-warm-up",
             RoboDojoEnv,
-            str(self.EXEC_ISAAC_PYTHON_PATH),
+            self.python,
             self.context_args(gpu, template),
             self.variables(gpu, template, None),
             self.robodojo_root,
@@ -181,7 +194,7 @@ class RoboDojoApps:
                     SimulatorProcess(
                         name,
                         RoboDojoEnv,
-                        str(self.EXEC_ISAAC_PYTHON_PATH),
+                        self.python,
                         self.context_args(gpu, app_dir),
                         self.variables(gpu, app_dir, mps_daemon),
                         self.robodojo_root,
@@ -205,7 +218,7 @@ class RoboDojoApps:
 
     @classmethod
     def build_no_inotify(cls, library_path: Path) -> None:
-        """no_inotify.c built into ``library_path`` (the Isaac container carries gcc)."""
+        """no_inotify.c built into ``library_path``."""
         subprocess.run(
             ["gcc", "-O2", "-fPIC", "-shared", str(cls.NO_INOTIFY_SOURCE_PATH), "-ldl", "-o", str(library_path)],
             check=True,

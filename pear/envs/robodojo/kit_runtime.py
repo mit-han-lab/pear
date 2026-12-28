@@ -106,11 +106,7 @@ class KitRuntime:
         repo_root_parser.add_argument("--repo-root", required=True)
         robodojo_root = Path(repo_root_parser.parse_known_args(self.context_args)[0].repo_root).resolve()
         sys.path[:0] = [str(robodojo_root), str(robodojo_root / "XPolicyLab")]
-        import utils.load_file  # RoboDojo's own package
-
-        # the arm64 Isaac image ships another ``utils``, which would shadow RoboDojo's
-        if Path(utils.load_file.__file__).resolve() != (robodojo_root / "utils/load_file.py").resolve():
-            raise RuntimeError(f"RoboDojo utils package is shadowed by {utils.load_file.__file__}")
+        import utils.load_file  # noqa: F401  # RoboDojo's own package
 
         return robodojo_root
 

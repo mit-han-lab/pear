@@ -11,9 +11,12 @@ import pytest
 from repository import REPO
 
 KIT_ROOT = os.environ.get("ROBODOJO_KIT_ROOT")  # a warmed-up Kit root (a server's template/kit): Kit starts offline
+KIT_EXTS_DIR = os.environ.get("ROBODOJO_KIT_EXTS_DIR")  # the Kit extensions Isaac Sim's packages leave out
 pytestmark = pytest.mark.skipif(
-    not KIT_ROOT, reason="needs a warmed-up Kit root in ROBODOJO_KIT_ROOT (the Isaac container)"
+    not (KIT_ROOT and KIT_EXTS_DIR),
+    reason="needs a warmed-up Kit root in ROBODOJO_KIT_ROOT and the Kit extensions in ROBODOJO_KIT_EXTS_DIR",
 )
+OFFLINE = ("unshare", "--map-root-user", "--net")  # a command without network, for any user
 APP_S = 600.0  # Kit starts and the crash ends the App within this
 # An App launched as KitRuntime launches it, then a write to address 0 on a second thread through a call that releases
 # the GIL, as on one of Kit's native threads; the main thread returns to Python every 0.1 s, as an App at work does
@@ -26,7 +29,8 @@ from pear.envs.robodojo.kit_runtime import KitRuntime
 parser = argparse.ArgumentParser()
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args(["--headless", "--device", "cpu", "--kit_args",
-                          f"--portable --portable-root {sys.argv[1]} --/physics/cudaDevice=-1"])
+                          f"--portable --portable-root {sys.argv[1]} --/physics/cudaDevice=-1 "
+                          f"--ext-folder {sys.argv[2]} --/app/extensions/registryEnabled=false"])
 launcher = KitRuntime.launch(AppLauncher, args)
 threading.Thread(target=ctypes.memset, args=(0, 0, 1), daemon=True).start()
 deadline = time.monotonic() + 60
@@ -39,8 +43,8 @@ print("outlived the crash", flush=True)
 @pytest.fixture
 def offline():
     # the crashing App runs without network, so that no report can leave whatever the settings do
-    if shutil.which("unshare") is None or subprocess.run(["unshare", "-n", "true"]).returncode != 0:
-        pytest.skip("needs unshare -n (the Isaac container)")
+    if shutil.which("unshare") is None or subprocess.run([*OFFLINE, "true"]).returncode != 0:
+        pytest.skip("needs a network namespace of its own (unshare)")
 
 
 def test_a_crash_on_a_second_thread_ends_the_app_with_its_signal_and_its_dump_stays_on_the_node(tmp_path, offline):
@@ -50,7 +54,7 @@ def test_a_crash_on_a_second_thread_ends_the_app_with_its_signal_and_its_dump_st
     log = tmp_path / "app.log"
     with log.open("wb") as out:
         status = subprocess.run(
-            ["unshare", "-n", sys.executable, "-c", CHILD, str(root)],
+            [*OFFLINE, sys.executable, "-c", CHILD, str(root), KIT_EXTS_DIR],
             env={**os.environ, "PYTHONPATH": f"{REPO}:{os.environ.get('PYTHONPATH', '')}", "CUDA_VISIBLE_DEVICES": ""},
             stdout=out,
             stderr=subprocess.STDOUT,
