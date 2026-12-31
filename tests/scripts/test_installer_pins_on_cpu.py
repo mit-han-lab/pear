@@ -148,12 +148,6 @@ def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_their_index_s_cu
     ]
 
 
-@pytest.mark.parametrize("package", ["ray", "numpy"])
-def test_a_robodojo_machine_s_ray_and_numpy_are_the_training_environment_s(package):
-    # a machine joins only a Ray cluster of its own Ray version, and exchanges arrays with it
-    assert PinFile.of_environment("robodojo")[package] == PinFile.of_environment("verl")[package]
-
-
 def test_the_two_conda_prefixes_share_one_list_and_differ_in_two_packages():
     common_names = set(PinFile(INSTALL_DIR / "sim/conda_common_versions.txt").versions)
     mesa_names = set(PinFile(INSTALL_DIR / "sim/mesa/versions.txt").versions)

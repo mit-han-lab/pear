@@ -13,7 +13,8 @@ One recipe per benchmark:
 
 ## Robotic Benchmarks
 
-Run a recipe on the head of a Ray cluster whose GPU nodes all started as `rollout`:
+Run a recipe on the head of a Ray cluster whose GPU nodes all started as `rollout`, and its simulator nodes, for
+RoboDojo or RoboLab, as `robodojo` or `robolab`:
 [Quick Start](../../docs/getting_started/quickstart.md) shows how to start one.
 
 ```bash

@@ -80,15 +80,16 @@ case "$1" in
     ;;
 esac
 """,
-    # a flash-attn 3 build leaves its wheel in the directory it is given, the unpacking of LIBERO-plus's assets their
-    # directory, and the environment's test FlashInfer's workspace, which its import makes under the home by default
+    # a flash-attn 3 build leaves its wheel in the directory it is given, the unpacking of LIBERO-plus's assets and of a
+    # Kit extension their directory, and the environment's test FlashInfer's workspace, which its import makes under the
+    # home by default
     "python": """record python "$@"
 environment=$(dirname "$(dirname "$0")")
 case "$*" in
   *platform.python_version*) cat "$environment/python_version" ;;
   *sysconfig*) echo "$environment/site-packages" ;;
   *bdist_wheel*) mkdir -p "${*: -1}" && touch "${*: -1}/flash_attn_3-3.0.0-cp312-cp312-linux_x86_64.whl" ;;
-  *libero_plus/unpack_assets.py*) mkdir -p "${*: -1}" ;;
+  *libero_plus/unpack_assets.py* | *"-m zipfile"*) mkdir -p "${*: -1}" ;;
   *test_training_environment_on_*) mkdir -p "${FLASHINFER_WORKSPACE_BASE:-$HOME}/.cache/flashinfer" ;;
 esac
 """,
@@ -186,8 +187,9 @@ class Installer:
         "flash-attn 3": "bdist_wheel",
         "LMCache": "build_lmcache_wheel.sh",
     }
-    # what the stand-in network serves as each package of RoboLab's host libraries
+    # what the stand-in network serves as each package of the host libraries and as each Kit extension
     HOST_DEB = b"a package"
+    KIT_EXTENSION = b"an extension"
 
     def __init__(self, directory: Path) -> None:
         self.tree = directory / "tree"
@@ -250,21 +252,24 @@ class Installer:
         self.serve_downloads()
 
     def serve_downloads(self) -> None:
-        """The stand-ins of uv's release archive, of micromamba's binary and of the packages of RoboLab's host libraries
-        on the stand-in network, and their checksums and the one of the stand-in for LIBERO-plus's archive as the ones
-        the tree pins."""
+        """The stand-ins of uv's release archive, of micromamba's binary, of the packages of the host libraries and of
+        RoboDojo's Kit extensions on the stand-in network, and their checksums and the one of the stand-in for
+        LIBERO-plus's archive as the ones the tree pins."""
         archive = self.server_dir / "uv-x86_64-unknown-linux-gnu.tar.gz"
         with tarfile.open(archive, "w:gz") as release:
             for tool in ("uv", "uvx"):
                 release.add(self.stand_in_dir / tool, f"uv-x86_64-unknown-linux-gnu/{tool}")
         micromamba = self.server_dir / "micromamba-linux-64"
         shutil.copy(self.stand_in_dir / "micromamba", micromamba)
-        host_debs = self.tree / "scripts/install/sim/robolab/host_debs.sha256"
-        deb_paths = [line.split()[1] for line in host_debs.read_text().splitlines()]
-        for deb_path in deb_paths:
-            (self.server_dir / Path(deb_path).name).write_bytes(self.HOST_DEB)
-        deb_sha256 = hashlib.sha256(self.HOST_DEB).hexdigest()
-        host_debs.write_text("".join(f"{deb_sha256}  {deb_path}\n" for deb_path in deb_paths))
+        for name, content in (
+            ("host_debs.sha256", self.HOST_DEB),
+            ("robodojo/kit_extensions.txt", self.KIT_EXTENSION),
+        ):
+            pins = self.tree / "scripts/install/sim" / name
+            files = [line.split(maxsplit=1)[1] for line in pins.read_text().splitlines()]
+            for file in files:
+                (self.server_dir / Path(file.split()[0]).name).write_bytes(content)
+            pins.write_text("".join(f"{hashlib.sha256(content).hexdigest()}  {file}\n" for file in files))
 
         versions = self.tree / "scripts/install/versions.env"
         pinned = versions.read_text()
@@ -679,15 +684,25 @@ def test_a_client_of_the_hub_has_its_telemetry_off_and_its_command_line_asks_for
     assert download.endswith(f" {variables}")
 
 
-def test_a_robodojo_machine_s_environment_is_installed_without_a_training_environment(installer):
-    process = installer.run("robodojo")
+@pytest.mark.parametrize(("machine_type", "kit_platform"), [("x86_64", "lx64"), ("aarch64", "la64")])
+def test_robodojo_s_runtime_has_its_packages_and_its_machine_type_s_extensions_and_libraries(
+    installer, machine_type, kit_platform
+):
+    process = installer.run("robodojo", MACHINE_TYPE=machine_type)
 
+    python, submodules = "WORK/envs/robodojo/bin/python", "WORK/robodojo_runtime/RoboDojo/third_party"
     assert process.returncode == 0, process.stderr
-    assert not (installer.work_dir / "envs/verl").exists()
     assert installer.calls("uv pip") == [
-        "uv pip install --python WORK/envs/robodojo/bin/python --constraint TREE/scripts/install/sim/robodojo/constraints.txt"
-        " -r TREE/pyproject.toml --extra robodojo"
+        f"uv pip install --python {python} --torch-backend=cu130 --index https://pypi.nvidia.com"
+        " -r TREE/pyproject.toml --extra robodojo",
+        f"uv pip install --python {python} --no-deps -e {submodules}/IsaacLab/source/isaaclab"
+        f" -e {submodules}/IsaacLab/source/isaaclab_assets -e {submodules}/IsaacLab/source/isaaclab_tasks"
+        f" -e {submodules}/IsaacLab/source/isaaclab_contrib -e {submodules}/curobo",
     ]
+    runtime_dir = installer.work_dir / "robodojo_runtime"
+    extensions = [extension.name for extension in (runtime_dir / "kit_exts").iterdir()]
+    assert len(extensions) == 2 and all(f".{kit_platform}." in extension for extension in extensions)
+    assert list((runtime_dir / "host/lib").iterdir())
 
 
 def test_the_station_s_environment_is_one_resolution_with_the_yam_s_sdk_then_pear_editable(installer):

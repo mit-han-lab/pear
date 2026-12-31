@@ -9,7 +9,6 @@
 #     MODEL=<model dir> EVAL_STEP=<an integer, the checkpoint's step> RUN=<run dir> bash examples/eval/eval_robolab.sh
 set -euo pipefail
 
-# resolved: the simulator machines' containers mount the repository at its resolved path
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$ROOT"
 

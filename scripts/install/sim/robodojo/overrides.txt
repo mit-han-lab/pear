@@ -1,0 +1,11 @@
+# Overrides of the resolution of RoboDojo's simulator environment (uv's UV_OVERRIDE), next to constraints.in: each
+# replaces what another package requires.
+
+# torch's CUDA 13.0 build, which runs on a GB300, in place of the 2.7.0 Isaac Sim requires, and none of its torchaudio,
+# which nothing imports.
+torch==2.9.0
+torchvision==0.24.0
+torchaudio ; python_version < "3"
+
+# numpy at what Isaac Sim requires, in place of the >=2.0 of plyfile, which viser requires.
+numpy==1.26.0

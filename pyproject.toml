@@ -50,8 +50,15 @@ libero_pro = [
     "pyarrow", "robosuite", "termcolor", "mujoco", "bddl", "future", "easydict", "cloudpickle", "matplotlib",
     "opencv-python", "gym",
 ]
-# the Ray of a RoboDojo simulator machine, at the training environment's versions
-robodojo = ["ray", "numpy"]
+# RoboDojo's simulator environment, next to its checkout's Isaac Lab and cuRobo: Isaac Sim with the Kit extensions its
+# Apps load, then what Isaac Lab, cuRobo and RoboDojo's own code require
+robodojo = [
+    "isaacsim[all,extscache]", "torch", "torchvision", "numpy", "warp-lang", "prettytable", "toml", "hidapi",
+    "gymnasium", "trimesh", "pyglet", "transformers", "einops", "pillow", "flatdict", "onnx", "protobuf", "tensorboard",
+    "cuda-core[cu13]", "importlib-resources", "matplotlib", "networkx", "numpy-quaternion", "pyyaml", "scipy",
+    "setuptools-scm", "tqdm", "viser", "yourdfpy", "huggingface-hub", "transforms3d", "msgpack-numpy",
+    "opencv-python-headless", "scikit-learn", "omegaconf", "hydra-core", "shapely", "rtree", "websockets", "h5py",
+]
 # the general evaluation; emoji and syllapy: IFBench's scorer imports them and no extra of evalscope installs them
 evalscope = ["evalscope", "emoji", "syllapy"]
 # the robot station (pear/deploy/station): its control and its configurations, the GUI service, the model clients, the
@@ -96,11 +103,11 @@ include = ["pear*"]
 exclude = ["pear.deploy.station.gui.page*"]  # the page's sources and what npm installs beside them: no Python
 
 [tool.setuptools.package-data]
-# the prompts, the families' tool configs and episodes, the agent loop's registry entry, RoboDojo's Isaac Python wrapper
-# and inotify shim, the rollout's and the server's kernels' CUDA sources and utils/sitecustomize/ (no package: examples/
-# put it on the path); of the robot station, the page's bundle, the video's fonts and the SO-101's description
+# the prompts, the families' tool configs and episodes, the agent loop's registry entry, RoboDojo's inotify shim, the
+# rollout's and the server's kernels' CUDA sources and utils/sitecustomize/ (no package: examples/ put it on the path);
+# of the robot station, the page's bundle, the video's fonts and the SO-101's description
 pear = [
-    "**/*.md", "**/*.yaml", "**/*.json", "**/*.sh", "**/*.c", "**/*.cu", "**/*.cuh",
+    "**/*.md", "**/*.yaml", "**/*.json", "**/*.c", "**/*.cu", "**/*.cuh",
     "utils/sitecustomize/sitecustomize.py", "deploy/station/gui/static/**", "deploy/station/records/video/fonts/*",
     "deploy/station/control/robots/so101/description/*",
 ]

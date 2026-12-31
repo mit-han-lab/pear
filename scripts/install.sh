@@ -13,7 +13,7 @@
 #   libero        the LIBERO simulator environment
 #   libero_plus   the LIBERO-plus simulator environment
 #   libero_pro    the LIBERO-PRO simulator environment
-#   robodojo      the Ray environment of RoboDojo's simulator machines
+#   robodojo      RoboDojo's runtime and environment
 #   robolab       RoboLab's runtime and environment
 #   mesa          Mesa, with which the LIBERO families' simulators render: their targets run it
 #   imagemagick   ImageMagick, for LIBERO-plus's motion blur: libero_plus runs it

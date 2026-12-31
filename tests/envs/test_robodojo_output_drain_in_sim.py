@@ -8,7 +8,7 @@ import pytest
 
 from repository import REPO
 
-ROBODOJO_ROOT = os.environ.get("ROBODOJO_ROOT")  # the patched RoboDojo checkout, for its PhysX warning monitor
+ROBODOJO_ROOT = os.environ.get("ROBODOJO_ROOT")  # the RoboDojo checkout, for its PhysX warning monitor
 pytestmark = pytest.mark.skipif(not ROBODOJO_ROOT, reason="needs the RoboDojo checkout in ROBODOJO_ROOT")
 BURST_BYTES = 4 * 1024 * 1024  # more than any pipe holds (the monitor asks for 1 MB, a spent user budget leaves 8 KB)
 DONE_S = 60.0  # a drained child's write, the tail thread's scan and its exit

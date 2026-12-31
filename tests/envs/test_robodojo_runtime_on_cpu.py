@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import platform
 import shutil
 import socket
 import stat
@@ -42,23 +43,27 @@ class FakeMps:
 
 
 class Setup:
-    """RoboDojo's side of a server on this machine (the GPUs, MPS and the inotify shim stood in for), its node's
-    settings in the environment."""
+    """RoboDojo's side of a server on this machine (the GPUs, MPS, the driver's Vulkan ICD and the inotify shim stood in
+    for, the machine an x86_64 one), its node's settings in the environment."""
 
     def __init__(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(RoboDojoApps, "gpu_uuids", staticmethod(lambda: UUIDS))
         monkeypatch.setattr(RoboDojoApps, "build_no_inotify", staticmethod(lambda library_path: library_path.touch()))
         monkeypatch.setattr(robodojo_apps, "MPSDaemon", FakeMps)
         monkeypatch.setattr(FakeMps, "started", [])
-        # the Apps' runtime directory, which a server makes: in the test's own directory, not on the machine
-        self.runtime_dir = tmp_path / "xdg-runtime"
-        monkeypatch.setattr(RoboDojoApps, "XDG_RUNTIME_DIR", self.runtime_dir)
+        monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+        self.vulkan_icd = tmp_path / "nvidia_icd.json"
+        self.vulkan_icd.touch()
+        monkeypatch.setattr(RoboDojoApps, "VULKAN_ICD_PATHS", (tmp_path / "no_icd.json", self.vulkan_icd))
         self.server_log: list[str] = []  # the lines of the server's log
         # a server on the node's second GPU, with its tool config
         self.context = ServerContext({"apps_per_gpu": APPS_PER_GPU}, tmp_path / "logs", [1], self.server_log.append)
+        self.python = tmp_path / "robodojo" / "bin" / "python"
         self.repo = tmp_path / "RoboDojo"
+        monkeypatch.setenv("ROBODOJO_PYTHON", str(self.python))
         monkeypatch.setenv("ROBODOJO_ROOT", str(self.repo))
         monkeypatch.setenv("ROBODOJO_KIT_EXTS_DIR", str(tmp_path / "kit_exts"))
+        monkeypatch.setenv("ROBODOJO_HOST_LIB_DIR", str(tmp_path / "host_lib"))
         monkeypatch.setenv("ROBODOJO_LOCAL_DIR", str(tmp_path / "local"))
         monkeypatch.delenv("ROBODOJO_MESH_STORE_TEMPLATE_DIR", raising=False)
         self.local_dir = tmp_path / "local" / "gpu1"  # in the node's local directory, named by the server's GPU
@@ -105,7 +110,7 @@ def test_every_app_has_its_gpu_its_kit_cache_and_its_gpu_s_mps_daemon(setup, mon
     app = apps[17]  # the second MPS server's second App
     cache = setup.local_dir / app.name
     assert app.command == [
-        str(RoboDojoApps.EXEC_ISAAC_PYTHON_PATH),
+        str(setup.python),
         "-u",
         "-m",
         "pear.sim.process",
@@ -125,14 +130,16 @@ def test_every_app_has_its_gpu_its_kit_cache_and_its_gpu_s_mps_daemon(setup, mon
     ]
     assert f"--portable-root {cache}/kit" in kit and "--/renderer/activeGpu=1" in kit
     assert app.variables["CUDA_VISIBLE_DEVICES"] == "GPU-b"
-    assert app.variables["XDG_CACHE_HOME"] == f"{cache}/xdg_cache"
-    # the one runtime directory of the node's Apps, made with the mode its users require
-    assert app.variables["XDG_RUNTIME_DIR"] == str(setup.runtime_dir)
-    assert stat.S_IMODE(setup.runtime_dir.stat().st_mode) == RoboDojoApps.XDG_RUNTIME_DIR_MODE
+    assert app.variables["HOME"] == f"{cache}/home" and app.variables["XDG_CACHE_HOME"] == f"{cache}/xdg_cache"
+    # the one runtime directory of the server's Apps, made with the mode its users require
+    runtime_dir = setup.local_dir / "xdg_runtime"
+    assert app.variables["XDG_RUNTIME_DIR"] == str(runtime_dir)
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == RoboDojoApps.XDG_RUNTIME_DIR_MODE
     # this repository first: the App's Python runs pear.sim.process out of the tree of its server
     assert app.variables["PYTHONPATH"] == f"{REPO}:{setup.repo}:{setup.repo}/XPolicyLab"
     assert app.variables["CUDA_MPS_PIPE_DIRECTORY"].endswith(f"mps/{host}-g1-1")
     assert app.variables["LD_PRELOAD"] == str(setup.local_dir / "libno_inotify.so")
+    assert app.variables["VK_ICD_FILENAMES"] == str(setup.vulkan_icd)
 
 
 def test_a_server_fills_its_apps_kit_cache_template_in_a_warm_up_on_its_gpu(setup):
@@ -143,7 +150,7 @@ def test_a_server_fills_its_apps_kit_cache_template_in_a_warm_up_on_its_gpu(setu
     host = socket.gethostname().split(".")[0]
     assert (warm_up.name, warm_up.command[0], warm_up.cwd) == (
         f"{host}-warm-up",
-        str(RoboDojoApps.EXEC_ISAAC_PYTHON_PATH),
+        str(setup.python),
         setup.repo,
     )
     assert setup.warm_up_requests == [{"op": "warm", "env_args": RoboDojoApps.WARM_UP_ENV_ARGS}]
@@ -152,6 +159,7 @@ def test_a_server_fills_its_apps_kit_cache_template_in_a_warm_up_on_its_gpu(setu
     kit = warm_up.context_args[-1]
     assert f"--portable-root {template}/kit" in kit and "--/renderer/activeGpu=1" in kit
     assert sorted(path.name for path in template.iterdir()) == sorted(RoboDojoApps.DIRECTORY_NAMES)
+    assert (template / RoboDojoApps.SCREENSHOTS_DIR).is_dir()  # ahead of Kit
     assert len(apps) == APPS_PER_GPU
 
 
@@ -162,6 +170,18 @@ def test_a_failed_warm_up_fails_the_server_before_any_app(setup):
         setup.setup_env()
 
     assert FakeMps.started == []
+
+
+def test_the_apps_of_an_aarch64_node_preload_its_libgomp_ahead_of_the_inotify_shim(setup, monkeypatch, tmp_path):
+    libgomp = tmp_path / "lib" / "aarch64-linux-gnu" / "libgomp.so.1"
+    libgomp.parent.mkdir(parents=True)
+    libgomp.touch()
+    monkeypatch.setattr(RoboDojoApps, "AARCH64_PRELOAD_GLOB", str(tmp_path / "lib" / "*" / "libgomp.so.1"))
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+
+    apps, _ = setup.setup_env()
+
+    assert apps[0].variables["LD_PRELOAD"] == f"{libgomp}:{setup.local_dir / 'libno_inotify.so'}"
 
 
 def test_a_server_on_the_gpu_of_an_earlier_one_sets_up_afresh(setup):
@@ -186,7 +206,7 @@ def test_robodojo_s_process_context_binds_its_kit_app_for_the_process_s_episodes
 
 
 def test_an_app_loads_its_entry_point_and_robodojo_s_env_class_without_ray():
-    # an App runs in the Isaac Python, which has no Ray (a None in sys.modules makes every import of it fail)
+    # an App runs in RoboDojo's environment, which has no Ray (a None in sys.modules makes every import of it fail)
     code = "import sys; sys.modules['ray'] = None; import pear.sim.process, pear.envs.robodojo.env"
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(REPO)}, check=True)
 

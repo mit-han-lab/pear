@@ -25,6 +25,7 @@ export WORK_DIR=<work dir>
 bash scripts/start_ray_node.sh trainer                   # the first node: a trainer node and the Ray head
 bash scripts/start_ray_node.sh trainer <head ip>:6379    # the other trainer nodes
 bash scripts/start_ray_node.sh rollout <head ip>:6379    # the rollout nodes: the vLLM engines and the simulators
+bash scripts/start_ray_node.sh robodojo <head ip>:6379   # only for RoboDojo: its simulator nodes
 ```
 
 ## Train
