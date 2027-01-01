@@ -247,7 +247,13 @@ class RunComparison:
             scores_b = self.sample_scores(self.run_dir_b, name)
             shared_samples = sorted(set(scores_a) & set(scores_b))
             if not shared_samples:
-                print(f"{name:22s} (missing in {'a' if not scores_a else 'b'})")
+                if scores_a and scores_b:
+                    reason = "no shared samples"
+                elif not scores_a and not scores_b:
+                    reason = "missing in both runs"
+                else:
+                    reason = "missing in a" if not scores_a else "missing in b"
+                print(f"{name:22s} ({reason})")
                 continue
 
             values_a = [scores_a[sample] for sample in shared_samples]
