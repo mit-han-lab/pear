@@ -240,8 +240,10 @@ class RunComparison:
         rng = random.Random(seed)
         tail = int(resamples * (1 - confidence) / 2)  # resamples below the interval, and above it
         name_a, name_b = self.names
+        level = f"{100 * confidence:g}%"
+        interval = f"{level} CI (paired bootstrap)"
 
-        print(f"{'benchmark':22s} {name_a:>16s} {name_b:>16s} {'diff':>8s} {'95% CI (paired bootstrap)':>28s}  n")
+        print(f"{'benchmark':22s} {name_a:>16s} {name_b:>16s} {'diff':>8s} {interval:>28s}  n")
         for name in self.config["benchmarks"]:
             scores_a = self.sample_scores(self.run_dir_a, name)
             scores_b = self.sample_scores(self.run_dir_b, name)
@@ -267,7 +269,7 @@ class RunComparison:
                 f"{significance_mark:2s} {sample_n}"
             )
 
-        print("* the 95% interval of the paired difference excludes 0")
+        print(f"* the {level} interval of the paired difference excludes 0")
 
     @staticmethod
     def sample_scores(run_dir: str, name: str) -> dict[str, float]:
