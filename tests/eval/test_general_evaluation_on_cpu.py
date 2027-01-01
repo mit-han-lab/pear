@@ -88,6 +88,27 @@ def test_the_comparison_pairs_the_samples_two_runs_share(tmp_path, capsys):
     assert RunComparison.sample_scores(str(tmp_path / "a"), "ifbench")["ifbench.jsonl:1"] == 1.0
 
 
+@pytest.mark.parametrize(
+    ("groups_a", "groups_b", "reason"),
+    [
+        ([1], [2], "no shared samples"),
+        ([], [], "missing in both runs"),
+        ([], [2], "missing in a"),
+        ([1], [], "missing in b"),
+    ],
+)
+def test_comparison_explains_why_there_are_no_pairs(tmp_path, capsys, groups_a, groups_b, reason):
+    for run, groups in (("a", groups_a), ("b", groups_b)):
+        if groups:
+            Reviews.write_rows(tmp_path / run, "ifbench", [Reviews.row(group, 1) for group in groups])
+
+    config = yaml.safe_load(GeneralEvaluation.CONFIG_PATH.read_text())
+    RunComparison(config, str(tmp_path / "a"), str(tmp_path / "b"), ("a", "b")).run()
+
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("ifbench"))
+    assert line.endswith(f"({reason})")
+
+
 def test_the_comparison_cli_does_not_count_replayed_reviews_as_repeats(tmp_path):
     final = [
         Reviews.row(group, value, sample_id=group * 2 + value, index=group * 2 + value)
