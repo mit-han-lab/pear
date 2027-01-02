@@ -112,3 +112,108 @@ def test_streamed_cards_preserve_expansion_scroll_context_usage_and_stable_numbe
         json.dumps({"type": "state", "data": {**state, "active_turn": {"attempt": "a261"}, "turn_number": 261}})
     )
     page.screenshot(path=tmp_path / "pear-station-turn-cards.png", full_page=True)
+
+
+def test_opening_another_history_task_ignores_delayed_earlier_events(page: Page) -> None:
+    task_a_id = "a" * 32
+    task_b_id = "b" * 32
+    tasks = [
+        {
+            "id": task_a_id,
+            "instruction": "Task Alpha",
+            "created": 1_700_000_001,
+            "model": "demo",
+            "backend": "fake",
+            "tags": [],
+        },
+        {
+            "id": task_b_id,
+            "instruction": "Task Beta",
+            "created": 1_700_000_002,
+            "model": "demo",
+            "backend": "fake",
+            "tags": [],
+        },
+    ]
+    events_by_task = {
+        task_a_id: [
+            {
+                "id": 1,
+                "task_id": task_a_id,
+                "type": "turn_started",
+                "time": 1_700_000_001,
+                "data": {"attempt": "a1", "turn_number": 1, "phase": "Done"},
+            },
+            {
+                "id": 2,
+                "task_id": task_a_id,
+                "type": "answer",
+                "time": 1_700_000_001,
+                "data": {"attempt": "a1", "turn_number": 1, "text": "answer A"},
+            },
+        ],
+        task_b_id: [
+            {
+                "id": 3,
+                "task_id": task_b_id,
+                "type": "turn_started",
+                "time": 1_700_000_002,
+                "data": {"attempt": "b1", "turn_number": 1, "phase": "Done"},
+            },
+            {
+                "id": 4,
+                "task_id": task_b_id,
+                "type": "answer",
+                "time": 1_700_000_002,
+                "data": {"attempt": "b1", "turn_number": 1, "text": "answer B"},
+            },
+        ],
+    }
+
+    page.add_init_script(
+        f"""
+        const origFetch = window.fetch.bind(window);
+        window.__taskAAborted = false;
+        window.fetch = async (input, init) => {{
+            const url = typeof input === 'string' ? input : input.url;
+            if (url.includes('/api/history/{task_a_id}/events') && !window.__taskAHeld) {{
+                window.__taskAHeld = true;
+                init?.signal?.addEventListener('abort', () => {{
+                    window.__taskAAborted = true;
+                }}, {{ once: true }});
+                const responsePromise = origFetch(input, {{ ...init, signal: undefined }});
+                await new Promise((resolve) => {{
+                    window.__releaseTaskA = resolve;
+                }});
+                return responsePromise;
+            }}
+            return origFetch(input, init);
+        }};
+        """
+    )
+    page.route("**/api/history", lambda route: route.fulfill(json=tasks))
+    page.route(
+        f"**/api/history/{task_a_id}/events*",
+        lambda route: route.fulfill(json=events_by_task[task_a_id]),
+    )
+    page.route(
+        f"**/api/history/{task_b_id}/events*",
+        lambda route: route.fulfill(json=events_by_task[task_b_id]),
+    )
+    page.route("**/api/history/*/annotations", lambda route: route.fulfill(json={"tags": []}))
+
+    page.goto("/")
+    page.get_by_role("button", name="History", exact=True).click()
+    page.get_by_role("button", name=re.compile("Task Alpha")).click()
+    page.wait_for_function("() => Boolean(window.__releaseTaskA)")
+
+    page.get_by_role("button", name="History", exact=True).click()
+    page.get_by_role("button", name=re.compile("Task Beta")).click()
+    expect(page.locator(".conversation-panel")).to_contain_text("answer B")
+    assert page.evaluate("() => window.__taskAAborted") is True
+
+    # Even if an un-aborted late response for Task Alpha resolves now, Task Beta keeps its turns.
+    page.evaluate("() => window.__releaseTaskA()")
+    expect(page.locator(".turn-card")).to_have_count(1)
+    expect(page.locator(".conversation-panel")).to_contain_text("answer B")
+    expect(page.locator(".conversation-panel")).not_to_contain_text("answer A")

@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import {ChevronRight, Clock3} from 'lucide-react';
 import {Api} from './api';
 import {countTags, hasTag, TagChip} from './Tags';
@@ -11,20 +11,47 @@ export function useHistory(refreshTags: () => void, showError: (message: string)
   const [opened, setOpened] = useState<Task | null>(null);
   const [pastEvents, setPastEvents] = useState<StreamEvent[]>([]);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const openRequest = useRef(0);
+  const openAbort = useRef<AbortController | null>(null);
+  const loadRequest = useRef(0);
+
+  function cancelOpen() {
+    openRequest.current += 1;
+    openAbort.current?.abort();
+    openAbort.current = null;
+  }
 
   async function load() {
+    cancelOpen();
     setOpened(null);
+    setPastEvents([]);
+    const request = ++loadRequest.current;
     try {
-      setRows(await Api.get<Task[]>('/api/history'));
+      const next = await Api.get<Task[]>('/api/history');
+      if (request === loadRequest.current) setRows(next);
     } catch (e) {
-      showError((e as Error).message);
+      if (request === loadRequest.current) showError((e as Error).message);
     }
   }
 
   /** Opens a task with its events. */
   async function open(task: Task) {
+    cancelOpen();
+    const request = openRequest.current;
+    const controller = new AbortController();
+    openAbort.current = controller;
     setOpened(task);
-    setPastEvents(await Api.get<StreamEvent[]>(`/api/history/${task.id}/events`));
+    setPastEvents([]);
+    try {
+      const next = await Api.get<StreamEvent[]>(`/api/history/${task.id}/events`, undefined, controller.signal);
+      if (request === openRequest.current) setPastEvents(next);
+    } catch (e) {
+      if (request === openRequest.current && !controller.signal.aborted) {
+        showError((e as Error).message);
+      }
+    } finally {
+      if (openAbort.current === controller) openAbort.current = null;
+    }
   }
 
   function saveAnnotations(id: string, value: Annotation) {
