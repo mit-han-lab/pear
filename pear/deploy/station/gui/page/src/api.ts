@@ -19,8 +19,8 @@ type RequestOptions = {
 export class Api {
   static readonly TIMEOUT_MS = 20000;
 
-  static get<T>(path: string, timeout?: number | null): Promise<T> {
-    return Api.request<T>(path, {timeout});
+  static get<T>(path: string, timeout?: number | null, signal?: AbortSignal): Promise<T> {
+    return Api.request<T>(path, {timeout, signal});
   }
 
   static post<T>(path: string, json?: unknown, timeout?: number | null): Promise<T> {
